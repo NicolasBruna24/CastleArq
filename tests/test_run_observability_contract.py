@@ -129,7 +129,7 @@ class ObservabilityContractTests(unittest.TestCase):
                           "traceback", "/tmp/", "executable"):
             self.assertNotIn(forbidden, flat)
 
-    def test_success_keeps_legacy_keys_and_adds_only_two(self):
+    def test_success_keeps_legacy_keys_and_adds_execution_evidence(self):
         result = ExecutionResult(
             True, 0, "out", "", warnings=("w1",),
             diagnostics=_diagnostics(),
@@ -140,8 +140,8 @@ class ObservabilityContractTests(unittest.TestCase):
         payload = run_response_from_execution("m", result).to_dict()
         self.assertEqual(
             sorted(payload),
-            ["execution", "exit_code", "model_id", "output",
-             "runtime_metrics", "warnings"],
+            ["execution", "execution_evidence", "exit_code", "model_id",
+             "output", "runtime_metrics", "warnings"],
         )
         self.assertEqual(payload["warnings"], ["w1"])
         self.assertEqual(payload["runtime_metrics"]["source"], "unavailable")

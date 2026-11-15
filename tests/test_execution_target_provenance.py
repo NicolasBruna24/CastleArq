@@ -186,11 +186,12 @@ class RequestedTargetProvenanceTests(unittest.TestCase):
         )
         payload = run_response_from_execution("model", result).to_dict()
 
-        # Ratified keys only; no runtime_metrics envelope, no new top-level or
-        # nested key is introduced by this change.
+        # Keep the ratified response keys and include the separately
+        # allow-listed final execution evidence.
         self.assertEqual(
             sorted(payload),
-            ["execution", "exit_code", "model_id", "output", "runtime_metrics", "warnings"],
+            ["execution", "execution_evidence", "exit_code", "model_id",
+             "output", "runtime_metrics", "warnings"],
         )
         self.assertEqual(payload["exit_code"], 0)
         self.assertEqual(payload["model_id"], "model")

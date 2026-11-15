@@ -25,6 +25,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
+from .runtime_devices import (
+    DeviceEnumerationStatus,
+    RuntimeDevice,
+    parse_llama_devices,
+    verify_device_pci_identity,
+)
+
 
 @dataclass(frozen=True)
 class RuntimeStatus:
@@ -108,6 +115,9 @@ class RuntimeCapability:
     reason: str | None = None
     compatibility_names: tuple[str, ...] = ()
     backend_arguments: tuple[tuple[str, str], ...] = ()
+    devices: tuple[RuntimeDevice, ...] = ()
+    device_enumeration_status: DeviceEnumerationStatus = DeviceEnumerationStatus.UNKNOWN
+    availability: RuntimeAvailability | None = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -122,6 +132,15 @@ class RuntimeCapability:
             raise ValueError("Available runtime requires a supported backend")
         if self.available and not self.prompt_input_modes:
             raise ValueError("Available runtime requires a prompt input mode")
+        if type(self.devices) is not tuple or any(
+            type(device) is not RuntimeDevice for device in self.devices
+        ):
+            raise ValueError("devices must be a tuple of RuntimeDevice values")
+        identifiers = tuple(device.identifier for device in self.devices)
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError("runtime device identifiers must be unique")
+        if not isinstance(self.device_enumeration_status, DeviceEnumerationStatus):
+            raise ValueError("device_enumeration_status is invalid")
 
     @property
     def invocable(self) -> bool:
@@ -130,7 +149,17 @@ class RuntimeCapability:
     def supports_runtime_name(self, name: str) -> bool:
         return name == self.name or name in self.compatibility_names
 
-    def backend_argument(self, backend: str) -> str | None:
+    def backend_argument(
+        self, backend: str, device_identifier: str | None = None
+    ) -> str | None:
+        if backend == "Vulkan" and self.devices:
+            if device_identifier is not None:
+                device = next(
+                    (item for item in self.devices if item.identifier == device_identifier),
+                    None,
+                )
+                return device.identifier if device is not None else None
+            return self.devices[0].identifier if len(self.devices) == 1 else None
         return dict(self.backend_arguments).get(backend)
 
 
@@ -212,11 +241,20 @@ def _detect_llama_capability(
         )
 
     devices_text = query_llama_devices(executable, probe)
-    if devices_text is None:
-        devices_text = ""
+    devices = tuple(
+        verify_device_pci_identity(device) for device in parse_llama_devices(devices_text)
+    )
     backends = ["CPU"]
-    if "Vulkan" in devices_text:
+    if devices:
         backends.append("Vulkan")
+    if devices_text is None:
+        enumeration_status = DeviceEnumerationStatus.FAILED
+    elif devices:
+        enumeration_status = DeviceEnumerationStatus.AVAILABLE
+    elif re.search(r"\(none\)|no devices available|no devices found", devices_text, re.IGNORECASE):
+        enumeration_status = DeviceEnumerationStatus.NO_DEVICES
+    else:
+        enumeration_status = DeviceEnumerationStatus.UNKNOWN
     prompt_modes = [PromptInputMode.ARGUMENT]
     if "--file" in help_text:
         prompt_modes.append(PromptInputMode.FILE)
@@ -231,6 +269,8 @@ def _detect_llama_capability(
         available=True,
         compatibility_names=("llama.cpp / llama.app", "llama.cpp"),
         backend_arguments=(("CPU", "none"), ("Vulkan", "Vulkan0")),
+        devices=devices,
+        device_enumeration_status=enumeration_status,
     )
 
 
@@ -258,6 +298,7 @@ def detect_llama_capability(
         prompt_input_modes=(),
         supports_one_shot=False,
         available=False,
+        availability=resolved.identity.availability,
         reason=resolved.identity.reason,
     )
 
@@ -276,22 +317,59 @@ def resolve_llama_runtime(
     which: Which = shutil.which,
     run: Run | None = None,
 ) -> ResolvedLlamaRuntime:
-    """Resolve and validate the official ``llama`` launcher from PATH."""
-    executable = which("llama")
-    if executable is None:
-        return ResolvedLlamaRuntime(
-            LlamaRuntimeIdentity("llama.cpp", None, None, None, None,
-                                 RuntimeAvailability.NOT_FOUND,
-                                 "llama executable was not found"),
-            None,
-        )
+    """Resolve and validate the official ``llama`` launcher.
+
+    If ``CASTLEARQ_LLAMA_RUNTIME`` is set, that explicit path is used with
+    priority over ``PATH``. An explicitly configured path that is invalid
+    (missing, not a regular file, or not executable) is reported as unusable
+    and is not silently replaced by a runtime found on ``PATH``.
+    """
+    explicit_path = os.environ.get("CASTLEARQ_LLAMA_RUNTIME") or None
+    if explicit_path:
+        executable = explicit_path
+        # Validación estricta para la ruta explícita configurada por el usuario.
+        if not os.path.exists(executable):
+            return ResolvedLlamaRuntime(
+                LlamaRuntimeIdentity(
+                    "llama.cpp", executable, executable.rsplit("/", 1)[-1], None, None,
+                    RuntimeAvailability.FOUND_UNUSABLE,
+                    "llama executable was not found",
+                ),
+                None,
+            )
+        if not os.path.isfile(executable):
+            return ResolvedLlamaRuntime(
+                LlamaRuntimeIdentity(
+                    "llama.cpp", executable, executable.rsplit("/", 1)[-1], None, None,
+                    RuntimeAvailability.FOUND_UNUSABLE,
+                    "llama executable is not a regular file",
+                ),
+                None,
+            )
+        if not os.access(executable, os.X_OK):
+            identity = LlamaRuntimeIdentity(
+                "llama.cpp", executable, executable.rsplit("/", 1)[-1], None, None,
+                RuntimeAvailability.FOUND_UNUSABLE, "llama is not executable",
+            )
+            return ResolvedLlamaRuntime(identity, None)
+    else:
+        executable = which("llama")
+        if executable is None:
+            return ResolvedLlamaRuntime(
+                LlamaRuntimeIdentity("llama.cpp", None, None, None, None,
+                                     RuntimeAvailability.NOT_FOUND,
+                                     "llama executable was not found"),
+                None,
+            )
+        name = executable.rsplit("/", 1)[-1]
+        if os.path.exists(executable) and not os.access(executable, os.X_OK):
+            identity = LlamaRuntimeIdentity(
+                "llama.cpp", executable, name, None, None,
+                RuntimeAvailability.FOUND_UNUSABLE, "llama is not executable",
+            )
+            return ResolvedLlamaRuntime(identity, None)
+
     name = executable.rsplit("/", 1)[-1]
-    if os.path.exists(executable) and not os.access(executable, os.X_OK):
-        identity = LlamaRuntimeIdentity(
-            "llama.cpp", executable, name, None, None,
-            RuntimeAvailability.FOUND_UNUSABLE, "llama is not executable",
-        )
-        return ResolvedLlamaRuntime(identity, None)
     capability = _detect_llama_capability(which=lambda _: executable, run=run)
     version = capability.version
     availability = (

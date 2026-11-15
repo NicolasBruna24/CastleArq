@@ -24,7 +24,9 @@ from castlearq.execution import ExecutionResult
 from castlearq.offload_evidence import (
     SUPPORTED_RUNTIME_VERSION,
     GpuOffloadEvidence,
+    OffloadPlacement,
     OffloadStatus,
+    SUPPORTED_RUNTIME_VERSION_LLAMA_090,
     assess_gpu_offload,
 )
 
@@ -101,6 +103,80 @@ class AssessGpuOffloadTests(unittest.TestCase):
                     "", text, 0, runtime_version=VERSION)
                 self.assertEqual(evidence.status, OffloadStatus.UNKNOWN)
 
+    def test_final_count_requires_the_entire_line_to_match(self):
+        for text in (
+            f"{FINAL} EXTRA",
+            f"unexpected prefix {FINAL}",
+            f"{FINAL} trailing diagnostic",
+            "load_tensors: offloaded 23-23 layers to GPU",
+        ):
+            with self.subTest(text=text):
+                evidence = assess_gpu_offload(
+                    "", text, 0,
+                    runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+                    backend="VULKAN",
+                )
+                self.assertIs(evidence.status, OffloadStatus.UNKNOWN)
+                self.assertIs(evidence.placement, OffloadPlacement.UNKNOWN)
+                self.assertEqual(evidence.evidence_category, "malformed_count")
+                self.assertIsNone(evidence.offloaded_layers)
+
+    def test_llama_090_timestamped_info_final_count_is_confirmed(self):
+        evidence = assess_gpu_offload(
+            "", "0.00.309.578 I " + FINAL, 0,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.CONFIRMED)
+        self.assertEqual(evidence.evidence_category, "final_count")
+        self.assertEqual(evidence.offloaded_layers, 23)
+        self.assertEqual(evidence.total_layers, 23)
+        self.assertEqual(evidence.evidence_lines, ("0.00.309.578 I " + FINAL,))
+
+    def test_llama_090_timestamped_info_partial_count_is_confirmed(self):
+        evidence = assess_gpu_offload(
+            "", "0.00.309.578 I " + PARTIAL, 0,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.CONFIRMED)
+        self.assertIs(evidence.placement, OffloadPlacement.PARTIAL)
+        self.assertEqual(evidence.offloaded_layers, 12)
+        self.assertEqual(evidence.total_layers, 23)
+
+    def test_llama_090_timestamped_info_requires_exact_prefix_and_line(self):
+        for text in (
+            "0.0.309.578 I " + FINAL,
+            "prefix 0.00.309.578 I " + FINAL,
+            "0.00.309.578 D " + FINAL,
+            "0.00:309:578 I " + FINAL,
+            "0.00.309.578 I " + FINAL + " extra",
+            FINAL + " extra",
+            "load_tensors: offloaded -1/23 layers to GPU",
+            "0.00.309.578 I load_tensors: offloaded 24/23 layers to GPU",
+            "0.00.309.578 I load_tensors: offloaded 23/23 layers",
+        ):
+            with self.subTest(text=text):
+                evidence = assess_gpu_offload(
+                    "", text, 0,
+                    runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+                    backend="VULKAN",
+                )
+                self.assertIs(evidence.status, OffloadStatus.UNKNOWN)
+                self.assertIs(evidence.placement, OffloadPlacement.UNKNOWN)
+                self.assertIsNone(evidence.offloaded_layers)
+                if "offloaded" in text and "layers to GPU" in text:
+                    self.assertEqual(evidence.evidence_category, "malformed_count")
+
+    def test_llama_090_timestamped_info_is_rejected_for_unknown_version(self):
+        evidence = assess_gpu_offload(
+            "", "0.00.309.578 I " + FINAL, 0,
+            runtime_version="0.9.1-dev (build 2, commit deadbee)",
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.UNKNOWN)
+        self.assertEqual(evidence.evidence_category, "unsupported_version")
+
     def test_zero_count_stays_unknown(self):
         evidence = assess_gpu_offload(
             "", "load_tensors: offloaded 0/23 layers to GPU",
@@ -170,6 +246,70 @@ class AssessGpuOffloadTests(unittest.TestCase):
                           "device_utilization"):
             self.assertFalse(hasattr(evidence, forbidden))
 
+    def test_llama_090_ca082_full_offload_is_confirmed_complete(self):
+        evidence = assess_gpu_offload(
+            "",
+            "llama_prepare_model_devices: using device Vulkan0 "
+            "(Intel(R) Graphics (BMG G31)) (0000:03:00.0) - 26055 MiB free\n"
+            "load_tensors: offloaded 23/23 layers to GPU",
+            0,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.CONFIRMED)
+        self.assertIs(evidence.placement, OffloadPlacement.COMPLETE)
+        self.assertEqual(evidence.evidence_lines, (FINAL,))
+        self.assertEqual(evidence.runtime_device.identifier, "Vulkan0")
+        self.assertEqual(evidence.runtime_device.physical_identity.pci_bdf, "0000:03:00.0")
+        # Runtime output gives the BDF, not independently verified PCI IDs.
+        self.assertFalse(evidence.runtime_device.physical_identity.verified)
+
+    def test_llama_090_partial_offload_is_distinguished(self):
+        evidence = assess_gpu_offload(
+            "", PARTIAL, 0,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.CONFIRMED)
+        self.assertIs(evidence.placement, OffloadPlacement.PARTIAL)
+
+    def test_llama_090_zero_layers_is_explicit_no_offload(self):
+        evidence = assess_gpu_offload(
+            "", "load_tensors: offloaded 0/23 layers to GPU", 0,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.NOT_CONFIRMED)
+        self.assertIs(evidence.placement, OffloadPlacement.NONE)
+        self.assertEqual(evidence.evidence_category, "no_offload")
+
+    def test_llama_090_missing_final_count_stays_unknown(self):
+        evidence = assess_gpu_offload(
+            "", "load_tensors: offloading layers to GPU", 0,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.UNKNOWN)
+        self.assertIs(evidence.placement, OffloadPlacement.UNKNOWN)
+
+    def test_llama_090_malformed_final_count_stays_unknown(self):
+        evidence = assess_gpu_offload(
+            "", "load_tensors: offloaded X/23 layers to GPU", 0,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.UNKNOWN)
+        self.assertEqual(evidence.evidence_category, "malformed_count")
+
+    def test_unknown_version_does_not_accept_known_looking_offload_line(self):
+        evidence = assess_gpu_offload(
+            "", FINAL, 0,
+            runtime_version="0.9.1-dev (build 2, commit deadbee)",
+            backend="VULKAN",
+        )
+        self.assertIs(evidence.status, OffloadStatus.UNKNOWN)
+        self.assertEqual(evidence.evidence_category, "unsupported_version")
+
 
 class ResultCompatibilityTests(unittest.TestCase):
     def test_existing_constructors_default_to_none(self):
@@ -202,8 +342,8 @@ class ResultCompatibilityTests(unittest.TestCase):
         names = sorted(f.name for f in dataclasses.fields(dto))
         self.assertEqual(
             names,
-            ["execution", "exit_code", "model_id", "output",
-             "runtime_metrics", "warnings"])
+            ["execution", "execution_evidence", "exit_code", "model_id",
+             "output", "runtime_metrics", "warnings"])
         self.assertEqual(
             sorted(dto.execution.keys()),
             ["elapsed_seconds", "stderr_bytes", "stdout_bytes",

@@ -28,8 +28,24 @@ import unittest
 from dataclasses import FrozenInstanceError
 from unittest import mock
 
-from castlearq.admission import EvaluationAdmission, _STRICT_EVALUATION_TOKEN
-from castlearq.compatibility_domain import CheckStatus, CompatibilityStatus
+from castlearq.admission import EvaluationAdmission
+from castlearq.compatibility_domain import (
+    CheckStatus,
+    CompatibilityCheck,
+    CompatibilityCondition,
+    CompatibilityResult,
+    CompatibilityStatus,
+)
+from castlearq.compatibility_evaluator import (
+    EvaluationContext,
+    RuntimeKnowledge,
+    evaluate,
+)
+from castlearq.compatibility_knowledge import (
+    KnowledgeKind,
+    KnowledgeScope,
+    KnowledgeSubject,
+)
 from castlearq.evaluation_admission import (
     PolicyAdmissionOutcome,
     PolicyDiagnostics,
@@ -37,6 +53,7 @@ from castlearq.evaluation_admission import (
 )
 from castlearq.evaluation_policy import (
     DecisionVerdict,
+    EvaluationOrigin,
     EvaluationPolicyConfig,
     PolicyReason,
     REASON_COMPATIBLE_PASS,
@@ -46,12 +63,24 @@ from castlearq.evaluation_policy import (
 )
 from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult
 from castlearq.evaluation_pipeline import StrictEvaluation
+from castlearq.knowledge_bridge import KnowledgeProjection
+from castlearq.model_domain import (
+    Model,
+    ModelArchitecture,
+    ModelArtifact,
+    ModelCapabilities,
+    ModelIdentity,
+    ModelPrecision,
+    ModelQuantization,
+    QuantizationStatus,
+)
+from tests.evaluation_fixtures import strict_evaluation
 
 
 def _make_result(
     status: str = "evaluated",
     evaluation: object = None,
-    imported: bool = False,
+    origin: EvaluationOrigin = EvaluationOrigin.CATALOG,
     blocking_outcome: str | None = None,
 ) -> EvaluateModelCompatibilityResult:
     return EvaluateModelCompatibilityResult(
@@ -63,7 +92,7 @@ def _make_result(
         integration=None,
         status=status,
         blocking_outcome=blocking_outcome,
-        imported=imported,
+        origin=origin,
     )
 
 
@@ -74,25 +103,22 @@ def _strict_eval(
     conditions: tuple = (),
     conflicts: tuple = (),
 ) -> object:
-    """Build a duck-typed StrictEvaluation with the fields ``decide()`` reads."""
-    eval_obj = mock.Mock()
-    eval_obj.projection = mock.Mock()
-    eval_obj.projection.conflicts = conflicts
-    eval_obj.result = mock.Mock()
-    eval_obj.result.status = result_status
-    eval_obj.result.checks = checks
-    eval_obj.result.conditions = conditions
-    return eval_obj
+    """Build a complete strict result, varying only checks under test."""
+    return strict_evaluation(
+        check_overrides={check.name: check.status for check in checks},
+        conflicts=conflicts,
+        conditions=conditions,
+        status_override=result_status,
+    )
 
 
-def _check(name: str, status: CheckStatus) -> mock.Mock:
-    check = mock.Mock()
-    check.name = name
-    check.status = status
-    check.expected = "val"
-    check.observed = "val" if status is CheckStatus.PASSED else None
-    check.evidence = ()
-    return check
+def _check(name: str, status: CheckStatus) -> CompatibilityCheck:
+    return CompatibilityCheck(
+        name=name,
+        status=status,
+        expected="val" if status is CheckStatus.PASSED else None,
+        observed="val" if status is CheckStatus.PASSED else None,
+    )
 
 
 class ContractTests(unittest.TestCase):
@@ -163,9 +189,8 @@ class ContractTests(unittest.TestCase):
         )
         outcome = apply_policy_to_admission(result)
         self.assertIsInstance(outcome.admission, EvaluationAdmission)
-        self.assertIs(
-            outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN
-        )
+        self.assertEqual(outcome.admission._admission_provenance.status, "evaluated")
+        self.assertEqual(outcome.admission._admission_provenance.verdict, "compatible")
 
 
 class FailClosedTests(unittest.TestCase):
@@ -174,7 +199,8 @@ class FailClosedTests(unittest.TestCase):
             outcome = apply_policy_to_admission(None)
         decide_mock.assert_not_called()
         self.assertEqual(outcome.admission, EvaluationAdmission("blocked", None))
-        self.assertIs(outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN)
+        self.assertEqual(outcome.admission._admission_provenance.status, "blocked")
+        self.assertIsNone(outcome.admission._admission_provenance.verdict)
         self.assertIsNone(outcome.policy_diagnostics)
 
     def test_result_without_status_attribute_fails_closed(self) -> None:
@@ -185,7 +211,8 @@ class FailClosedTests(unittest.TestCase):
         decide_mock.assert_not_called()
         self.assertEqual(outcome.admission.status, "blocked")
         self.assertIsNone(outcome.admission.verdict)
-        self.assertIs(outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN)
+        self.assertEqual(outcome.admission._admission_provenance.status, "blocked")
+        self.assertIsNone(outcome.admission._admission_provenance.verdict)
         self.assertIsNone(outcome.policy_diagnostics)
 
     def test_blocked_result_keeps_blocked(self) -> None:
@@ -196,7 +223,8 @@ class FailClosedTests(unittest.TestCase):
         decide_mock.assert_not_called()
         self.assertEqual(outcome.admission.status, "blocked")
         self.assertIsNone(outcome.admission.verdict)
-        self.assertIs(outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN)
+        self.assertEqual(outcome.admission._admission_provenance.status, "blocked")
+        self.assertIsNone(outcome.admission._admission_provenance.verdict)
         self.assertIsNone(outcome.policy_diagnostics)
 
     def test_evaluated_without_evaluation_keeps_blocked(self) -> None:
@@ -207,7 +235,8 @@ class FailClosedTests(unittest.TestCase):
         decide_mock.assert_not_called()
         self.assertEqual(outcome.admission.status, "evaluated")
         self.assertIsNone(outcome.admission.verdict)
-        self.assertIs(outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN)
+        self.assertEqual(outcome.admission._admission_provenance.status, "evaluated")
+        self.assertIsNone(outcome.admission._admission_provenance.verdict)
         self.assertIsNone(outcome.policy_diagnostics)
 
     def test_evaluated_evaluation_without_projection_yields_insufficient_evidence(self) -> None:
@@ -215,26 +244,34 @@ class FailClosedTests(unittest.TestCase):
         eval_obj = mock.Mock(spec=["result"])
         eval_obj.result = mock.Mock(status=CompatibilityStatus.COMPATIBLE, conditions=(), checks=())
         result = _make_result(status="evaluated", evaluation=eval_obj)
-        with mock.patch("castlearq.evaluation_admission.decide") as decide_mock:
+        with mock.patch("castlearq.evaluation_admission.decide", side_effect=decide) as decide_mock:
             outcome = apply_policy_to_admission(result)
-        decide_mock.assert_not_called()
+        decide_mock.assert_called_once()
         self.assertEqual(outcome.admission.status, "evaluated")
         self.assertEqual(outcome.admission.verdict, "insufficient_evidence")
-        self.assertIs(outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN)
-        self.assertIsNone(outcome.policy_diagnostics)
+        self.assertEqual(outcome.admission._admission_provenance.status, "evaluated")
+        self.assertEqual(
+            outcome.admission._admission_provenance.verdict,
+            "insufficient_evidence",
+        )
+        self.assertIsNotNone(outcome.policy_diagnostics)
 
     def test_evaluated_evaluation_without_result_yields_insufficient_evidence(self) -> None:
         # 5. Evaluacion sin result: nunca obtiene admision ejecutable
         eval_obj = mock.Mock(spec=["projection"])
         eval_obj.projection = mock.Mock(conflicts=())
         result = _make_result(status="evaluated", evaluation=eval_obj)
-        with mock.patch("castlearq.evaluation_admission.decide") as decide_mock:
+        with mock.patch("castlearq.evaluation_admission.decide", side_effect=decide) as decide_mock:
             outcome = apply_policy_to_admission(result)
-        decide_mock.assert_not_called()
+        decide_mock.assert_called_once()
         self.assertEqual(outcome.admission.status, "evaluated")
         self.assertEqual(outcome.admission.verdict, "insufficient_evidence")
-        self.assertIs(outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN)
-        self.assertIsNone(outcome.policy_diagnostics)
+        self.assertEqual(outcome.admission._admission_provenance.status, "evaluated")
+        self.assertEqual(
+            outcome.admission._admission_provenance.verdict,
+            "insufficient_evidence",
+        )
+        self.assertIsNotNone(outcome.policy_diagnostics)
 
     def test_complete_evaluation_invokes_decide(self) -> None:
         # 6. Evaluacion completa que si pasa por decide()
@@ -264,8 +301,12 @@ class FailClosedTests(unittest.TestCase):
             self.assertNotEqual(outcome.admission.verdict, "compatible")
             self.assertNotEqual(outcome.admission.verdict, "compatible_with_conditions")
             self.assertEqual(outcome.admission.verdict, "insufficient_evidence")
-            self.assertIs(outcome.admission._admission_provenance, _STRICT_EVALUATION_TOKEN)
-            self.assertIsNone(outcome.policy_diagnostics)
+            self.assertEqual(outcome.admission._admission_provenance.status, "evaluated")
+            self.assertEqual(
+                outcome.admission._admission_provenance.verdict,
+                "insufficient_evidence",
+            )
+            self.assertIsNotNone(outcome.policy_diagnostics)
 
     def test_blocked_result_with_evaluation_never_decides(self) -> None:
         # Representable state: status blocked but evaluation present. Must not
@@ -298,10 +339,10 @@ class MappingTests(unittest.TestCase):
         result = _make_result(
             status="evaluated",
             evaluation=_strict_eval(
-                result_status=CompatibilityStatus.COMPATIBLE,
+                result_status=CompatibilityStatus.COMPATIBLE_WITH_CONDITIONS,
                 checks=(_check("artifact-model identity", CheckStatus.PASSED),),
                 conditions=(
-                    mock.Mock(name="memory headroom", description="..."),
+                    CompatibilityCondition(name="memory headroom", description="..."),
                 ),
             ),
         )
@@ -337,6 +378,55 @@ class MappingTests(unittest.TestCase):
             outcome.admission.verdict, "insufficient_evidence"
         )
 
+    def test_import_identity_only_unknown_is_policy_allowed(self) -> None:
+        result = _make_result(
+            evaluation=_strict_eval(
+                result_status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+                checks=(_check("artifact-model identity", CheckStatus.UNKNOWN),),
+            ),
+            origin=EvaluationOrigin.LOCAL_IMPORT,
+        )
+        outcome = apply_policy_to_admission(result)
+        self.assertEqual(outcome.admission.verdict, "compatible")
+        self.assertEqual(
+            outcome.policy_diagnostics.reasons[0].code,
+            "IMPORTED_IDENTITY_UNKNOWN_TOLERATED",
+        )
+        self.assertIs(
+            outcome.policy_diagnostics.evaluation.result.checks[0].status,
+            CheckStatus.UNKNOWN,
+        )
+
+    def test_import_identity_plus_other_unknown_escalates(self) -> None:
+        result = _make_result(
+            evaluation=_strict_eval(
+                result_status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+                checks=(
+                    _check("artifact-model identity", CheckStatus.UNKNOWN),
+                    _check("runtime backend support", CheckStatus.UNKNOWN),
+                ),
+            ),
+            origin=EvaluationOrigin.LOCAL_IMPORT,
+        )
+        outcome = apply_policy_to_admission(result)
+        self.assertEqual(outcome.admission.verdict, "insufficient_evidence")
+
+    def test_imported_identity_tolerance_can_be_disabled_by_policy(self) -> None:
+        result = _make_result(
+            evaluation=_strict_eval(
+                result_status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+                checks=(_check("artifact-model identity", CheckStatus.UNKNOWN),),
+            ),
+            origin=EvaluationOrigin.LOCAL_IMPORT,
+        )
+        outcome = apply_policy_to_admission(
+            result,
+            policy=EvaluationPolicyConfig(
+                allow_imported_identity_unknown=False
+            ),
+        )
+        self.assertEqual(outcome.admission.verdict, "insufficient_evidence")
+
     def test_waiver_identity_is_not_a_technical_condition(self) -> None:
         # Waiver of unknown identity yields ALLOW but, without technical
         # conditions, the verdict is plain ``compatible``.
@@ -368,7 +458,7 @@ class MappingTests(unittest.TestCase):
             evaluation=_strict_eval(
                 result_status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
                 checks=(_check("artifact-model identity", CheckStatus.UNKNOWN),),
-                conditions=(mock.Mock(name="memory headroom", description="..."),),
+                conditions=(CompatibilityCondition(name="memory headroom", description="..."),),
             ),
         )
         policy = EvaluationPolicyConfig(allow_unknown_identity=True)
@@ -387,12 +477,12 @@ class MappingTests(unittest.TestCase):
         result = _make_result(
             status="evaluated",
             evaluation=_strict_eval(
-                result_status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+                result_status=CompatibilityStatus.COMPATIBLE,
                 checks=(
                     _check("runtime artifact support", CheckStatus.UNKNOWN),
                 ),
             ),
-            imported=False,
+            origin=EvaluationOrigin.CATALOG,
         )
         outcome = apply_policy_to_admission(result)
         self.assertEqual(outcome.admission.verdict, "insufficient_evidence")
@@ -409,7 +499,7 @@ class MappingTests(unittest.TestCase):
         self.assertIsNotNone(outcome.policy_diagnostics)
         self.assertEqual(
             outcome.policy_diagnostics.policy_id,
-            "strict-v1-zero-tolerance",
+            "strict-v2-import-aware",
         )
         self.assertEqual(
             outcome.policy_diagnostics.reasons[0].code, REASON_COMPATIBLE_PASS

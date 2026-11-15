@@ -11,6 +11,7 @@ downloaded and no real hardware probe happens.
 from __future__ import annotations
 
 import ast
+import copy
 import inspect
 import unittest
 from dataclasses import replace
@@ -37,12 +38,13 @@ from castlearq.execution_preparation import (
 )
 from castlearq.models import ArtifactSpec, ModelSpec
 from castlearq.runner import ModelRunner
-from castlearq.runtimes import PromptInputMode, RuntimeCapability
+from castlearq.runtimes import PromptInputMode, RuntimeCapability, RuntimeAvailability
 from castlearq.selection import (
     RuntimeSelection,
     RuntimeSelectionError,
     SelectionErrorCode,
 )
+from tests.evaluation_fixtures import strict_evaluation
 
 SOURCE = Path("castlearq/execute_model.py").read_text(encoding="utf-8")
 
@@ -108,12 +110,12 @@ def _executable(artifact):
 
 
 
-def _admitting_evaluation():
-    """Evaluation result that projects to an admitting Admission via to_admission()."""
-    from unittest import mock
-
-    strict_result = mock.Mock(status="compatible")
-    evaluation = mock.Mock(result=strict_result)
+def _admitting_evaluation(*, conditions=(), strict=None):
+    """Complete strict evaluation that projects to an admitting admission."""
+    evaluation = (
+        strict if strict is not None
+        else strict_evaluation(conditions=conditions)
+    )
     return EvaluateModelCompatibilityResult(
         model_id="test-model",
         artifact=None,
@@ -149,7 +151,9 @@ class _FakeSelector:
         self.calls = []
         self.order = order
 
-    def select(self, compatibility, capability, executable_artifact):
+    def select(
+        self, compatibility, capability, executable_artifact, *, requested_backend=None
+    ):
         self.calls.append((compatibility, capability, executable_artifact))
         if self.order is not None:
             self.order.append("select")
@@ -388,13 +392,13 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(len(h.preflight.calls), 2)
         self.assertEqual(len(h.runner.calls), 2)
 
-    def test_admission_denial_happens_after_resolution(self):
+    def test_admission_denial_happens_before_target_preparation(self):
         h = _Harness()
         error = h.run_error(
             admission=em.EvaluationAdmission(status="evaluated", verdict="incompatible")
         )
         self.assertIsInstance(error, em.ExecuteAdmissionDeniedError)
-        self.assertEqual(h.order, ["resolve", "capability"])
+        self.assertEqual(h.order, [])
 
 
 class AdmissionTests(unittest.TestCase):
@@ -423,31 +427,39 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(len(h.runner.calls), 1)
 
+    def test_shallow_copy_of_valid_admission_still_proceeds(self):
+        h = _Harness()
+        admission = to_admission(_admitting_evaluation())
+        self.assertIs(copy.copy(admission), admission)
+        self.assertTrue(h.run(admission=copy.copy(admission)).success)
+
+    def test_dataclasses_replace_copy_is_not_authorized(self):
+        h = _Harness()
+        admission = to_admission(_admitting_evaluation())
+        with self.assertRaises(em.ExecuteAdmissionDeniedError):
+            h.run(admission=replace(admission))
+        self.assertEqual(h.runner.calls, [])
+
     def test_evaluated_with_conditions_proceeds(self):
         h = _Harness()
-        admitting = to_admission(_admitting_evaluation())
-        admission = replace(admitting, verdict="compatible_with_conditions")
+        from castlearq.compatibility_domain import CompatibilityCondition
+
+        admission = to_admission(
+            _admitting_evaluation(
+                conditions=(
+                    CompatibilityCondition(
+                        name="memory headroom", description="sufficient headroom"
+                    ),
+                )
+            )
+        )
         result = h.run(admission=admission)
         self.assertTrue(result.success)
         self.assertEqual(len(h.runner.calls), 1)
 
-    def test_verdict_enum_and_case_are_normalized(self):
-        from unittest import mock
-
+    def test_policy_mints_canonical_admission_verdict(self):
         h = _Harness()
-        strict_result = mock.Mock(status="Compatible")
-        evaluation = mock.Mock(result=strict_result)
-        result = EvaluateModelCompatibilityResult(
-            model_id="test-model",
-            artifact=None,
-            runtime="llama.cpp CLI",
-            capability=None,
-            evaluation=evaluation,
-            integration=None,
-            status="EVALUATED",
-            blocking_outcome=None,
-        )
-        result = h.run(admission=to_admission(result))
+        result = h.run(admission=to_admission(_admitting_evaluation()))
         self.assertTrue(result.success)
 
     def test_duck_typed_summary_is_rejected(self):
@@ -472,11 +484,45 @@ class AdmissionTests(unittest.TestCase):
 
     def test_insufficient_evidence_denies_by_default(self):
         h = _Harness()
-        admitting = to_admission(_admitting_evaluation())
-        admission = replace(admitting, verdict="insufficient_evidence")
+        from castlearq.compatibility_domain import CheckStatus
+
+        insufficient = to_admission(
+            _admitting_evaluation(
+                strict=strict_evaluation(
+                    check_overrides={
+                        "artifact-model identity": CheckStatus.UNKNOWN
+                    }
+                )
+            )
+        )
+        self.assertEqual(insufficient.verdict, "insufficient_evidence")
+        admission = replace(insufficient, verdict="compatible")
         error = h.run_error(admission=admission)
         self.assertIsInstance(error, em.ExecuteAdmissionDeniedError)
-        self.assertIn("insufficient_evidence", str(error))
+        self.assertIn("not issued by the authorized", str(error))
+        self.assertEqual(h.runner.calls, [])
+
+    def test_denied_admission_cannot_be_elevated(self):
+        from castlearq.compatibility_domain import CheckStatus
+
+        h = _Harness()
+        denied = to_admission(
+            _admitting_evaluation(
+                strict=strict_evaluation(
+                    check_overrides={"artifact format support": CheckStatus.FAILED}
+                )
+            )
+        )
+        self.assertEqual(denied.verdict, "blocked")
+        error = h.run_error(admission=replace(denied, verdict="compatible"))
+        self.assertIsInstance(error, em.ExecuteAdmissionDeniedError)
+        self.assertEqual(h.runner.calls, [])
+
+    def test_manually_constructed_admission_is_rejected(self):
+        h = _Harness()
+        admission = em.EvaluationAdmission("evaluated", "compatible")
+        error = h.run_error(admission=admission)
+        self.assertIsInstance(error, em.ExecuteAdmissionDeniedError)
         self.assertEqual(h.runner.calls, [])
 
     def test_missing_verdict_denies_by_default(self):
@@ -509,6 +555,53 @@ class AdmissionTests(unittest.TestCase):
             h.order,
             ["resolve", "capability", "compatibility", "preflight", "select", "run"],
         )
+
+    def test_exception_preserves_capability_and_admission_identity(self):
+        """ExecuteAdmissionDeniedError keeps capability and admission by identity.
+
+        When the evaluation flow has a capability and an admission at hand
+        (``prepare_execute_evaluation`` passes both), the raised
+        ``ExecuteAdmissionDeniedError`` must store them by identity so the HTTP
+        layer can classify the refusal without re-evaluating or re-probing.
+        Neither field may be rebound, copied or dropped.
+        """
+        from castlearq.admission import EvaluationAdmission
+        from castlearq.evaluation_admission import PolicyAdmissionOutcome
+        from castlearq.execution_flow import prepare_execute_evaluation
+
+        capability = _capability(
+            available=False,
+            availability=RuntimeAvailability.FOUND_UNUSABLE,
+            reason="llama probe did not produce a usable runtime",
+        )
+        admission = EvaluationAdmission(status="blocked", verdict=None)
+        evaluation = EvaluateModelCompatibilityResult(
+            model_id="m1",
+            artifact=None,
+            runtime="llama.cpp CLI",
+            capability=capability,
+            evaluation=None,
+            integration=None,
+            status="blocked",
+            blocking_outcome="Runtime is not available: probe indeterminate",
+        )
+
+        with mock.patch(
+            "castlearq.execution_flow.evaluate_model_compatibility",
+            return_value=evaluation,
+        ), mock.patch(
+            "castlearq.execution_flow.apply_policy_to_admission",
+            return_value=PolicyAdmissionOutcome(admission=admission),
+        ):
+            with self.assertRaises(em.ExecuteAdmissionDeniedError) as caught:
+                prepare_execute_evaluation("m1")
+
+        error = caught.exception
+        self.assertIsInstance(error, em.ExecutePreparationError)
+        # Identity preservation: the very objects handed to the exception are
+        # the ones exposed, not copies or re-probed values.
+        self.assertIs(error.capability, capability)
+        self.assertIs(error.admission, admission)
 
 
 class LegacyCompatibilityGateTests(unittest.TestCase):
@@ -562,19 +655,18 @@ class SharedPreparationDelegationTests(unittest.TestCase):
         )
 
         with mock.patch.object(
-            em, "prepare_execution", return_value=preparation
-        ) as prepare_execution:
+            em, "resolve_execution_target", return_value=preparation
+        ) as resolve_target:
             result = h.run(backend_preference="CPU")
 
         self.assertTrue(result.success)
-        prepare_execution.assert_called_once()
-        args, kwargs = prepare_execution.call_args
+        resolve_target.assert_called_once()
+        args, kwargs = resolve_target.call_args
         self.assertIs(args[0], h.model)
         self.assertIs(args[1], h.artifact)
         self.assertIs(args[2], h.capability)
         self.assertIs(args[3], h.deps.model_store)
-        self.assertEqual(kwargs["admission"].verdict, "compatible")
-        self.assertIsNone(kwargs.get("requested_backend"))
+        self.assertEqual(kwargs["requested_backend"], "CPU")
 
         preparation_dependencies = kwargs["dependencies"]
         self.assertIs(
@@ -702,7 +794,7 @@ class SharedPreparationDelegationTests(unittest.TestCase):
             "selection failed", compatibility_warnings=("compatibility warning",)
         )
         with mock.patch.object(
-            em, "prepare_execution", side_effect=neutral_error
+            em, "resolve_execution_target", side_effect=neutral_error
         ):
             error = h.run_error()
 
@@ -724,7 +816,7 @@ class SharedPreparationDelegationTests(unittest.TestCase):
             for node in ast.walk(function)
             if isinstance(node, ast.Name)
         }
-        self.assertIn("prepare_execution", names)
+        self.assertIn("resolve_execution_destination", names)
         for duplicate_step in (
             "detect_hardware",
             "detect_backends",
@@ -821,6 +913,12 @@ class RequestAndRunnerTests(unittest.TestCase):
         self.assertEqual(request.prompt, "hello")
         self.assertIs(request.target, target)
         self.assertEqual(request.timeout_seconds, 600.0)
+        self.assertIsNone(request.max_tokens)
+
+    def test_custom_max_tokens_is_forwarded_to_runner(self):
+        h = _Harness()
+        h.run(max_tokens=48)
+        self.assertEqual(h.runner.calls[0][2].max_tokens, 48)
 
     def test_custom_timeout_is_forwarded(self):
         h = _Harness()

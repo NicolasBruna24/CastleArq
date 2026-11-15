@@ -113,7 +113,12 @@ LLAMACPP: KnowledgeSubject = KnowledgeSubject(
 OLLAMA: KnowledgeSubject = KnowledgeSubject(
     kind=KnowledgeKind.RUNTIME,
     canonical_id="ollama",
-    display_name="Ollama",
+)
+
+# OpenVINO runtime subject (declarative knowledge, B9.6.1)
+OPENVINO: KnowledgeSubject = KnowledgeSubject(
+    kind=KnowledgeKind.RUNTIME,
+    canonical_id="openvino",
 )
 
 BACKEND_CPU: KnowledgeSubject = KnowledgeSubject(
@@ -139,6 +144,11 @@ BACKEND_SYCL: KnowledgeSubject = KnowledgeSubject(
 
 FORMAT_GGUF: KnowledgeSubject = KnowledgeSubject(
     kind=KnowledgeKind.FORMAT, canonical_id="gguf", display_name="GGUF",
+)
+
+# OpenVINO format subject (declarative knowledge, B9.6.1)
+FORMAT_OPENVINO_IR: KnowledgeSubject = KnowledgeSubject(
+    kind=KnowledgeKind.FORMAT, canonical_id="openvino ir",
 )
 
 # Architecture identifiers come from the project's own architecture registry

@@ -35,25 +35,13 @@ from castlearq.execute_model import (
     ExecutePreparationError,
     execute_model,
 )
-from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, to_admission
+from castlearq.evaluate_compatibility import to_admission
+from tests.evaluation_fixtures import evaluated_result
 
 
 def _admitting_evaluation():
     """Evaluation result that projects to an admitting Admission via to_admission()."""
-    from unittest import mock
-
-    strict_result = mock.Mock(status="compatible")
-    evaluation = mock.Mock(result=strict_result)
-    return EvaluateModelCompatibilityResult(
-        model_id="model-1",
-        artifact=None,
-        runtime="llama.cpp CLI",
-        capability=None,
-        evaluation=evaluation,
-        integration=None,
-        status="evaluated",
-        blocking_outcome=None,
-    )
+    return evaluated_result("model-1")
 
 from castlearq.execution import (
     ArtifactPreflightError,

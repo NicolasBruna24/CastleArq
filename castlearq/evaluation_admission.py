@@ -16,8 +16,8 @@
 
 Adapts an ``EvaluateModelCompatibilityResult`` into an ``EvaluationAdmission``
 by applying the operational policy (:func:`castlearq.evaluation_policy.decide`).
-The decision produced by ``decide()`` prevails over the default verdict
-projected by ``to_admission()`` when a valid evaluation exists.
+The final admission is minted directly from that decision; no provisional
+admission projection makes a competing policy decision.
 
 Diagnostics of policy (``policy_id``, ``reasons``, ``evaluation``) remain
 separate from ``EvaluationAdmission`` in :class:`PolicyDiagnostics`.  They are
@@ -32,18 +32,18 @@ import cycles.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-from .admission import EvaluationAdmission
+from .admission import EvaluationAdmission, _issue_evaluation_admission
 from .evaluation_policy import (
     DecisionVerdict,
+    EvaluationOrigin,
     EvaluationPolicyConfig,
     PolicyReason,
     decide,
 )
 from .evaluate_compatibility import (
     EvaluateModelCompatibilityResult,
-    to_admission,
 )
 from .evaluation_pipeline import StrictEvaluation
 
@@ -74,16 +74,18 @@ def apply_policy_to_admission(
     result: EvaluateModelCompatibilityResult | None,
     policy: EvaluationPolicyConfig | None = None,
 ) -> PolicyAdmissionOutcome:
-    """Apply the evaluation policy to one compatibility result.
+    """Apply policy once, then mint the final admission from that decision.
 
     ``decide()`` is only invoked when the result carries a real evaluation:
     ``result is not None``, ``result.status == "evaluated"`` and
     ``result.evaluation is not None``. Blocked or unevaluated results keep
-    their ``to_admission()`` projection (fail-closed) and are never
+    a fail-closed admission and are never
     rehabilitated by the policy.
 
-    When a valid decision exists, its verdict prevails over the default
-    verdict projected by ``to_admission()``:
+    No provisional admission verdict is computed before policy. This keeps
+    UNKNOWN handling and the final admission decision in one authority.
+
+    Decision mapping:
 
     - ``ALLOW`` -> ``compatible_with_conditions`` when
       ``evaluation.result.conditions`` is non-empty, else ``compatible``.
@@ -93,39 +95,29 @@ def apply_policy_to_admission(
     # Fail-closed: no real evaluation -> no policy decision.
     if result is None:
         return PolicyAdmissionOutcome(
-            admission=to_admission(None),
+            admission=_mint_admission("blocked", None),
             policy_diagnostics=None,
         )
 
     status = getattr(result, "status", None)
     if status != "evaluated":
         return PolicyAdmissionOutcome(
-            admission=to_admission(result),
+            admission=_mint_admission(str(status or "blocked"), None),
             policy_diagnostics=None,
         )
 
     evaluation = getattr(result, "evaluation", None)
     if evaluation is None:
         return PolicyAdmissionOutcome(
-            admission=to_admission(result),
+            admission=_mint_admission("evaluated", None),
             policy_diagnostics=None,
         )
 
-    # Incomplete strict evaluation structure: if status="evaluated" but the
-    # evaluation lacks required fields (projection or result) needed by decide(),
-    # do NOT delegate permissively to to_admission() (which might produce
-    # compatible). Mint a non-executable admission with insufficient_evidence
-    # while preserving provenance.
-    if not hasattr(evaluation, "projection") or not hasattr(evaluation, "result"):
-        base = to_admission(result)
-        return PolicyAdmissionOutcome(
-            admission=replace(base, verdict="insufficient_evidence"),
-            policy_diagnostics=None,
-        )
-
-    decision = decide(evaluation, policy)
-
-    base = to_admission(result)  # provenance + status; verdict is default only
+    origin = getattr(result, "origin", EvaluationOrigin.CATALOG)
+    if not isinstance(origin, EvaluationOrigin):
+        # An invalid/missing origin cannot request the local-import tolerance.
+        origin = EvaluationOrigin.CATALOG
+    decision = decide(evaluation, policy, origin=origin)
 
     if decision.verdict is DecisionVerdict.ALLOW:
         has_conditions = bool(decision.evaluation.result.conditions)
@@ -137,7 +129,7 @@ def apply_policy_to_admission(
     else:  # DecisionVerdict.ESCALATE
         final_verdict = "insufficient_evidence"
 
-    admission = replace(base, verdict=final_verdict)
+    admission = _mint_admission("evaluated", final_verdict)
 
     diagnostics = PolicyDiagnostics(
         policy_id=decision.policy_id,
@@ -148,3 +140,8 @@ def apply_policy_to_admission(
         admission=admission,
         policy_diagnostics=diagnostics,
     )
+
+
+def _mint_admission(status: str, verdict: str | None) -> EvaluationAdmission:
+    """Mint an admission with the internal evaluation-flow provenance."""
+    return _issue_evaluation_admission(status, verdict)

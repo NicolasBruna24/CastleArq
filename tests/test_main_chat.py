@@ -36,39 +36,12 @@ from castlearq.compatibility_domain import CheckStatus, CompatibilityStatus
 from castlearq.main import chat_model
 from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, to_admission
 from castlearq.evaluation_admission import apply_policy_to_admission
+from tests.evaluation_fixtures import evaluated_result
 
 
 def _admitting_evaluation():
     """Evaluation result that projects to an admitting Admission via to_admission()."""
-    from unittest import mock
-
-    strict_result = mock.Mock(
-        status=CompatibilityStatus.COMPATIBLE,
-        checks=(
-            mock.Mock(
-                name="artifact-model identity",
-                status=CheckStatus.PASSED,
-                expected="val",
-                observed="val",
-                evidence=(),
-            ),
-        ),
-        conditions=(),
-    )
-    evaluation = mock.Mock(
-        projection=mock.Mock(conflicts=()),
-        result=strict_result,
-    )
-    return EvaluateModelCompatibilityResult(
-        model_id="test-model",
-        artifact=None,
-        runtime="llama.cpp CLI",
-        capability=None,
-        evaluation=evaluation,
-        integration=None,
-        status="evaluated",
-        blocking_outcome=None,
-    )
+    return evaluated_result("test-model")
 
 from castlearq.models import ArtifactSpec, ArtifactState, ModelSpec, Quantization
 from castlearq.runtimes import PromptInputMode, RuntimeCapability

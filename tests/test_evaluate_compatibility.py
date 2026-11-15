@@ -13,13 +13,18 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from castlearq.compatibility_domain import CheckStatus
+from castlearq.compatibility_domain import (
+    CheckStatus,
+    CompatibilityCondition,
+    CompatibilityStatus,
+)
 from castlearq import evaluate_compatibility as uc
 from castlearq import initial_knowledge as ik
 from castlearq.models import ArtifactSpec, ArtifactState, ModelSpec
 from castlearq.model_store import StoredArtifact
 from castlearq.observation_knowledge import IntegrationResult
 from castlearq.runtimes import PromptInputMode, RuntimeCapability
+from tests.evaluation_fixtures import strict_evaluation
 
 
 def _capability(**overrides):
@@ -92,6 +97,8 @@ def _deps(**overrides):
         registry=ik.INITIAL_KNOWLEDGE_REGISTRY,
         integrate_fn=lambda: IntegrationResult(),
         evaluate_fn=mock.Mock(return_value="EVAL-SENTINEL"),
+        runtime_artifact_evidence_producer=None,  # None usa RuntimeArtifactObserver().observe por defecto (llama.cpp)
+        observe_runtime_artifact=True,
     )
     base.update(overrides)
     return uc.EvaluateCompatibilityDependencies(**base)
@@ -236,13 +243,30 @@ class B915FailureTests(unittest.TestCase):
 
 
 class AdmissionProjectionTests(unittest.TestCase):
-    def _result(self, status="evaluated", verdict=None):
-        strict_result = None
-        if verdict is not None:
-            strict_result = mock.Mock(status=verdict)
+    def _result(self, status="evaluated", verdict=None, check_overrides=None):
         evaluation = None
-        if strict_result is not None:
-            evaluation = mock.Mock(result=strict_result)
+        if verdict is not None:
+            overrides = dict(check_overrides or {})
+            conditions = ()
+            strict_status = None
+            if verdict == "compatible_with_conditions":
+                conditions = (
+                    CompatibilityCondition(
+                        name="technical condition", description="required"
+                    ),
+                )
+                strict_status = CompatibilityStatus.COMPATIBLE_WITH_CONDITIONS
+            elif verdict == "incompatible":
+                overrides["artifact format support"] = CheckStatus.FAILED
+                strict_status = CompatibilityStatus.INCOMPATIBLE
+            elif verdict == "insufficient_evidence":
+                overrides["artifact-model identity"] = CheckStatus.UNKNOWN
+                strict_status = CompatibilityStatus.INSUFFICIENT_EVIDENCE
+            evaluation = strict_evaluation(
+                check_overrides=overrides,
+                conditions=conditions,
+                status_override=strict_status,
+            )
         return uc.EvaluateModelCompatibilityResult(
             model_id="m1",
             artifact=None,
@@ -269,17 +293,17 @@ class AdmissionProjectionTests(unittest.TestCase):
 
     def test_incompatible_projects_denying_verdict(self):
         admission = uc.to_admission(self._result(verdict="incompatible"))
-        self.assertEqual(admission, uc.EvaluationAdmission("evaluated", "incompatible"))
+        self.assertEqual(admission, uc.EvaluationAdmission("evaluated", "blocked"))
 
-    def test_insufficient_runtime_only_projects_admitting_verdict(self):
-        result = self._result(verdict="insufficient_evidence")
-        runtime_check = mock.Mock(status=CheckStatus.UNKNOWN)
-        runtime_check.name = "runtime artifact support"
-        result.evaluation.result.checks = (runtime_check,)
+    def test_insufficient_runtime_unknown_remains_escalated(self):
+        result = self._result(
+            verdict="compatible",
+            check_overrides={"runtime artifact support": CheckStatus.UNKNOWN},
+        )
         admission = uc.to_admission(result)
         self.assertEqual(
             admission,
-            uc.EvaluationAdmission("evaluated", "compatible"),
+            uc.EvaluationAdmission("evaluated", "insufficient_evidence"),
         )
 
     def test_blocked_result_has_no_admitting_verdict(self):
@@ -294,7 +318,8 @@ class AdmissionProjectionTests(unittest.TestCase):
         self.assertEqual(uc.to_admission(None), uc.EvaluationAdmission("blocked", None))
         malformed = mock.Mock(status="evaluated", evaluation=mock.Mock(result=None))
         self.assertEqual(
-            uc.to_admission(malformed), uc.EvaluationAdmission("evaluated", None)
+            uc.to_admission(malformed),
+            uc.EvaluationAdmission("evaluated", "insufficient_evidence"),
         )
 
 

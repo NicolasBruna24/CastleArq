@@ -31,16 +31,14 @@ from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, t
 # pipeline, so tests exercising preparation supply an admitting signal.
 def _admitting_evaluation():
     """Evaluation result that projects to an admitting Admission via to_admission()."""
-    from unittest import mock
+    from tests.evaluation_fixtures import strict_evaluation
 
-    strict_result = mock.Mock(status="compatible")
-    evaluation = mock.Mock(result=strict_result)
     return EvaluateModelCompatibilityResult(
         model_id="test-model",
         artifact=None,
         runtime="llama.cpp CLI",
         capability=None,
-        evaluation=evaluation,
+        evaluation=strict_evaluation(),
         integration=None,
         status="evaluated",
         blocking_outcome=None,

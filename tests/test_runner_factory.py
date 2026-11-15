@@ -39,16 +39,14 @@ from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, t
 
 def _admitting_evaluation():
     """Evaluation result that projects to an admitting Admission via to_admission()."""
-    from unittest import mock
+    from tests.evaluation_fixtures import strict_evaluation
 
-    strict_result = mock.Mock(status="compatible")
-    evaluation = mock.Mock(result=strict_result)
     return EvaluateModelCompatibilityResult(
         model_id="model-1",
         artifact=None,
         runtime="llama.cpp CLI",
         capability=None,
-        evaluation=evaluation,
+        evaluation=strict_evaluation(),
         integration=None,
         status="evaluated",
         blocking_outcome=None,
@@ -400,7 +398,7 @@ class RunnerFactoryIntegrationTests(unittest.TestCase):
                 model=self.model, artifact=self.artifact, imported=False, path=None
             )
             with patch(
-                "castlearq.execute_model.prepare_execution",
+                "castlearq.execute_model.resolve_execution_target",
                 return_value=self.preparation,
             ), patch(
                 "castlearq.execute_model.create_runner",
@@ -434,7 +432,7 @@ class RunnerFactoryIntegrationTests(unittest.TestCase):
                 model=self.model, artifact=self.artifact, imported=False, path=None
             )
             with patch(
-                "castlearq.execute_model.prepare_execution",
+                "castlearq.execute_model.resolve_execution_target",
                 return_value=self.preparation,
             ), patch(
                 "castlearq.execute_model.create_runner",
@@ -462,7 +460,7 @@ class RunnerFactoryIntegrationTests(unittest.TestCase):
                 model=self.model, artifact=self.artifact, imported=False, path=None
             )
             with patch(
-                "castlearq.execute_model.prepare_execution",
+                "castlearq.execute_model.resolve_execution_target",
                 return_value=self.preparation,
             ), patch(
                 "castlearq.execute_model.create_runner",
@@ -491,7 +489,7 @@ class RunnerFactoryIntegrationTests(unittest.TestCase):
                 model=self.model, artifact=self.artifact, imported=False, path=None
             )
             with patch(
-                "castlearq.execute_model.prepare_execution",
+                "castlearq.execute_model.resolve_execution_target",
                 return_value=self.preparation,
             ), self.assertRaises(ExecutePreparationError):
                 execute_model(
@@ -525,7 +523,7 @@ class RunnerFactoryIntegrationTests(unittest.TestCase):
                 model=self.model, artifact=self.artifact, imported=False, path=None
             )
             with patch(
-                "castlearq.execute_model.prepare_execution",
+                "castlearq.execute_model.resolve_execution_target",
                 return_value=preparation,
             ):
                 result = execute_model(
@@ -582,7 +580,7 @@ class RunnerFactoryIntegrationTests(unittest.TestCase):
             with patch(
                 "castlearq.execute_model.create_runner"
             ) as factory, patch(
-                "castlearq.execute_model.prepare_execution",
+                "castlearq.execute_model.resolve_execution_destination",
                 side_effect=AdmissionDeniedError("denied"),
             ), self.assertRaises(ExecuteAdmissionDeniedError):
                 execute_model(

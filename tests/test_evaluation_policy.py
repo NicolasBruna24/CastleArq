@@ -43,9 +43,11 @@ from castlearq.evaluation_policy import (
     REASON_BLOCKED_BY_CONFLICT,
     REASON_COMPATIBLE_PASS,
     REASON_INSUFFICIENT_EVIDENCE,
+    REASON_IMPORTED_IDENTITY_UNKNOWN,
     REASON_UNSUPPORTED_CHECK,
     REASON_WAIVER_IDENTITY_UNKNOWN,
     DecisionVerdict,
+    EvaluationOrigin,
     EvaluationDecision,
     EvaluationPolicyConfig,
     PolicyReason,
@@ -62,6 +64,7 @@ from castlearq.model_domain import (
     ModelQuantization,
     QuantizationStatus,
 )
+from tests.evaluation_fixtures import strict_evaluation
 
 
 def _dummy_evaluation(
@@ -69,31 +72,10 @@ def _dummy_evaluation(
     checks: tuple[CompatibilityCheck, ...] = (),
     conflicts: tuple[KnowledgeConflict, ...] = (),
 ) -> StrictEvaluation:
-    model = Model(
-        identity=ModelIdentity(name="Demo", model_id="demo"),
-        architecture=ModelArchitecture(architecture="Transformer"),
-        capabilities=ModelCapabilities(),
-    )
-    artifact = ModelArtifact(
-        identifier="demo",
-        format="gguf",
-        precision=ModelPrecision(),
-        quantization=ModelQuantization(QuantizationStatus.UNKNOWN),
-    )
-    context = EvaluationContext(runtime=RuntimeKnowledge(name="llama.cpp"))
-    projection = KnowledgeProjection(
-        runtime=KnowledgeSubject(kind=KnowledgeKind.RUNTIME, canonical_id="llama.cpp"),
-        scope=KnowledgeScope(),
-        runtime_knowledge=context.runtime,
+    return strict_evaluation(
+        check_overrides={check.name: check.status for check in checks},
         conflicts=conflicts,
-    )
-    result = CompatibilityResult(status=status, checks=checks)
-    return StrictEvaluation(
-        model=model,
-        artifact=artifact,
-        context=context,
-        projection=projection,
-        result=result,
+        status_override=status,
     )
 
 
@@ -135,7 +117,7 @@ class ContractAndImmutabilityTests(unittest.TestCase):
         )
         decision = decide(eval_obj)
         self.assertIs(decision.evaluation, eval_obj)
-        self.assertEqual(decision.policy_id, "strict-v1-zero-tolerance")
+        self.assertEqual(decision.policy_id, "strict-v2-import-aware")
 
     def test_invalid_construction_raises(self) -> None:
         with self.assertRaises(ValueError):
@@ -224,6 +206,121 @@ class VerdictDerivationTests(unittest.TestCase):
 
 
 class PrecedenceAndWaiverTests(unittest.TestCase):
+    def test_import_identity_unknown_only_is_allowed_without_promoting_check(self):
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+            checks=(_check(IDENTITY_CHECK_NAME, CheckStatus.UNKNOWN),),
+        )
+        decision = decide(eval_obj, origin=EvaluationOrigin.LOCAL_IMPORT)
+        self.assertEqual(decision.verdict, DecisionVerdict.ALLOW)
+        self.assertEqual(
+            decision.reasons[0].code, REASON_IMPORTED_IDENTITY_UNKNOWN
+        )
+        self.assertIs(
+            decision.evaluation.result.checks[0].status, CheckStatus.UNKNOWN
+        )
+        self.assertIs(decision.origin, EvaluationOrigin.LOCAL_IMPORT)
+
+    def test_import_identity_plus_other_unknown_escalates(self):
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+            checks=(
+                _check(IDENTITY_CHECK_NAME, CheckStatus.UNKNOWN),
+                _check("runtime backend support", CheckStatus.UNKNOWN),
+            ),
+        )
+        decision = decide(eval_obj, origin=EvaluationOrigin.LOCAL_IMPORT)
+        self.assertEqual(decision.verdict, DecisionVerdict.ESCALATE)
+
+    def test_import_failed_check_denies(self):
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.INCOMPATIBLE,
+            checks=(
+                _check(IDENTITY_CHECK_NAME, CheckStatus.UNKNOWN),
+                _check("artifact format support", CheckStatus.FAILED),
+            ),
+        )
+        decision = decide(eval_obj, origin=EvaluationOrigin.LOCAL_IMPORT)
+        self.assertEqual(decision.verdict, DecisionVerdict.DENY)
+
+    def test_conflict_denies_import_even_with_identity_tolerance(self):
+        subject = KnowledgeSubject(kind=KnowledgeKind.RUNTIME, canonical_id="llama.cpp")
+        object_ = KnowledgeSubject(kind=KnowledgeKind.BACKEND, canonical_id="cpu")
+        conflict = KnowledgeConflict(
+            assertions=(
+                KnowledgeAssertion(
+                    subject=subject,
+                    predicate=KnowledgePredicate.SUPPORTS,
+                    object=object_,
+                    state=KnowledgeState.SUPPORTED,
+                ),
+                KnowledgeAssertion(
+                    subject=subject,
+                    predicate=KnowledgePredicate.SUPPORTS,
+                    object=object_,
+                    state=KnowledgeState.UNSUPPORTED,
+                ),
+            )
+        )
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+            checks=(_check(IDENTITY_CHECK_NAME, CheckStatus.UNKNOWN),),
+            conflicts=(conflict,),
+        )
+        decision = decide(eval_obj, origin=EvaluationOrigin.LOCAL_IMPORT)
+        self.assertEqual(decision.verdict, DecisionVerdict.DENY)
+        self.assertEqual(decision.reasons[0].code, REASON_BLOCKED_BY_CONFLICT)
+
+    def test_import_identity_passed_all_passed_allows(self):
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.COMPATIBLE,
+            checks=(
+                _check(IDENTITY_CHECK_NAME, CheckStatus.PASSED),
+                _check("artifact format support", CheckStatus.PASSED),
+            ),
+        )
+        decision = decide(eval_obj, origin=EvaluationOrigin.LOCAL_IMPORT)
+        self.assertEqual(decision.verdict, DecisionVerdict.ALLOW)
+
+    def test_import_identity_failed_denies(self):
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.INCOMPATIBLE,
+            checks=(_check(IDENTITY_CHECK_NAME, CheckStatus.FAILED),),
+        )
+        decision = decide(eval_obj, origin=EvaluationOrigin.LOCAL_IMPORT)
+        self.assertEqual(decision.verdict, DecisionVerdict.DENY)
+
+    def test_strict_policy_disables_import_identity_tolerance(self):
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+            checks=(_check(IDENTITY_CHECK_NAME, CheckStatus.UNKNOWN),),
+        )
+        decision = decide(
+            eval_obj,
+            EvaluationPolicyConfig(allow_imported_identity_unknown=False),
+            origin=EvaluationOrigin.LOCAL_IMPORT,
+        )
+        self.assertEqual(decision.verdict, DecisionVerdict.ESCALATE)
+
+    def test_import_tolerance_does_not_override_general_waiver_semantics(self):
+        eval_obj = _dummy_evaluation(
+            status=CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+            checks=(_check(IDENTITY_CHECK_NAME, CheckStatus.UNKNOWN),),
+        )
+        decision = decide(
+            eval_obj,
+            EvaluationPolicyConfig(
+                allow_unknown_identity=False,
+                allow_imported_identity_unknown=True,
+            ),
+            origin=EvaluationOrigin.CATALOG,
+        )
+        self.assertEqual(decision.verdict, DecisionVerdict.ESCALATE)
+
+    def test_boolean_is_not_accepted_as_origin(self):
+        with self.assertRaises(ValueError):
+            decide(_dummy_evaluation(), origin=True)  # type: ignore[arg-type]
+
     def test_conflict_precedes_failed_and_unknown(self) -> None:
         subj = KnowledgeSubject(kind=KnowledgeKind.RUNTIME, canonical_id="llama.cpp")
         obj = KnowledgeSubject(kind=KnowledgeKind.BACKEND, canonical_id="cuda")

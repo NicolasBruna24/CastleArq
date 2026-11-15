@@ -30,6 +30,7 @@ from .downloads.inspection import ArtifactFilesystemInspector, ArtifactFilesyste
 from .model_store import ModelStore, UnsafePathError
 from .models import ArtifactSpec
 from .offload_evidence import GpuOffloadEvidence
+from .runtime_devices import PhysicalDeviceIdentity, RuntimeDevice
 
 
 class ExecutionError(Exception):
@@ -38,6 +39,20 @@ class ExecutionError(Exception):
 
 class InvalidExecutionRequestError(ExecutionError):
     """Raised when an execution request cannot be used safely."""
+
+
+DEFAULT_MAX_TOKENS = 256
+
+
+def validate_max_tokens(value: object) -> int | None:
+    """Validate an optional generation limit, rejecting bool-as-int values."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_tokens must be an integer")
+    if value <= 0:
+        raise ValueError("max_tokens must be greater than zero")
+    return value
 
 
 class PreflightErrorCode(str, Enum):
@@ -235,17 +250,19 @@ class ExecutionTarget:
 
     ``runtime`` and ``backend`` name the target that the selector chose. The
     optional ``requested_backend`` and ``requested_device_argument`` record
-    that choice as it was requested from the runtime, i.e. the backend
-    CastleArq selected and the device argument its capability maps that
-    backend to. These are requested-target provenance only; a missing value
-    is explicit ``None`` and never a fabricated default, and they are not a
-    claim about which device actually performed the work.
+    that choice as it was requested from the runtime. ``runtime_device`` is
+    the enumerated reference, while ``required_physical_identity`` is a
+    separate caller requirement; neither is proof that the eventual process
+    used the hardware. Actual runtime reports and sysfs correlation are kept
+    in execution evidence.
     """
 
     runtime: str
     backend: str
     requested_backend: str | None = None
     requested_device_argument: str | None = None
+    runtime_device: RuntimeDevice | None = None
+    required_physical_identity: PhysicalDeviceIdentity | None = None
 
 
 @dataclass(frozen=True)
@@ -260,6 +277,11 @@ class ExecutionRequest:
     prompt: str
     target: ExecutionTarget | None = None
     timeout_seconds: float | None = None
+    # None leaves generation length to the selected runtime's default.
+    max_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_max_tokens(self.max_tokens)
 
 
 @dataclass(frozen=True)
@@ -340,6 +362,10 @@ def validate_execution_request(request: ExecutionRequest) -> None:
         raise InvalidExecutionRequestError("Execution request artifact is invalid")
     if not isinstance(request.prompt, str) or not request.prompt.strip():
         raise InvalidExecutionRequestError("Execution request prompt must not be empty")
+    try:
+        validate_max_tokens(request.max_tokens)
+    except ValueError as error:
+        raise InvalidExecutionRequestError(str(error)) from error
     if request.target is not None:
         if (
             not isinstance(request.target, ExecutionTarget)

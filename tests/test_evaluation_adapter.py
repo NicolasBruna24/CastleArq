@@ -41,6 +41,17 @@ def capability(name, *compatibility_names):
     )
 
 
+def identity(name, *compatibility_names):
+    """Identidad mínima sin atributos de capacidad ejecutable."""
+
+    class _Identity:
+        def __init__(self) -> None:
+            self.name = name
+            self.compatibility_names = tuple(compatibility_names)
+
+    return _Identity()
+
+
 def spec(**overrides):
     base = dict(
         name="Qwen3 Demo", provider="Unknown", family="Qwen3",
@@ -69,22 +80,23 @@ class PurityTests(unittest.TestCase):
         for node in ast.walk(tree):
             self.assertNotIsInstance(node, ast.Import)
             if isinstance(node, ast.ImportFrom):
-                self.assertNotIn(node.module, FORBIDDEN_IMPORTS - {"runtimes"})
+                self.assertNotIn(node.module, FORBIDDEN_IMPORTS - {"runtime_identity"})
                 imported.add(node.module)
-        # `runtimes` is allowed ONLY as a TYPE_CHECKING type hint import.
-        runtime_imports = [
+        # `runtime_identity` is allowed ONLY as a TYPE_CHECKING type hint import.
+        runtime_identity_imports = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.module == "runtimes"]
-        self.assertEqual(len(runtime_imports), 1)
+            if isinstance(node, ast.ImportFrom) and node.module == "runtime_identity"]
+        self.assertEqual(len(runtime_identity_imports), 1)
         parent = tree.body
         guarded = [node for node in parent
                    if isinstance(node, ast.If)
                    and isinstance(node.test, ast.Name)
                    and node.test.id == "TYPE_CHECKING"]
         self.assertEqual(len(guarded), 1)
-        in_guard = any(node in guarded[0].body for node in runtime_imports)
+        in_guard = any(node in guarded[0].body
+                       for node in runtime_identity_imports)
         self.assertTrue(in_guard)
-        self.assertEqual(imported, ALLOWED_IMPORTS | {"runtimes"})
+        self.assertEqual(imported, ALLOWED_IMPORTS | {"runtime_identity"})
 
     def test_module_performs_no_io_or_environment_access(self):
         tree = ast.parse(
@@ -253,6 +265,35 @@ class RuntimeResolutionTests(unittest.TestCase):
         before = self.REGISTRY.entries
         ea.resolve_runtime(self.REGISTRY, capability("llama.cpp"))
         self.assertEqual(self.REGISTRY.entries, before)
+
+    def test_independent_identity_resolves_runtime(self):
+        """Una identidad sin atributos de capacidad resuelve el runtime."""
+        ident = identity("llama.cpp", "llama.cpp")
+        subject = ea.resolve_runtime(self.REGISTRY, ident)
+        self.assertEqual(subject.canonical_id, "llama.cpp")
+
+    def test_independent_identity_without_executable_resolves_ollama(self):
+        """La identidad independiente resuelve ollama por canonical_id exacto."""
+        ident = identity("ollama")
+        subject = ea.resolve_runtime(self.REGISTRY, ident)
+        self.assertEqual(subject.canonical_id, "ollama")
+
+    def test_runtime_capability_still_works_as_identity(self):
+        """RuntimeCapability cumple estructuralmente RuntimeIdentity."""
+        subject = ea.resolve_runtime(self.REGISTRY, capability("llama.cpp"))
+        self.assertEqual(subject.canonical_id, "llama.cpp")
+
+    def test_independent_identity_ambiguous_is_rejected(self):
+        """Un nombre que matchea múltiples sujetos sigue rechazándose."""
+        ident = identity("llama.cpp / llama.app")  # alias compuesto, no es canonical_id
+        with self.assertRaises(ValueError):
+            ea.resolve_runtime(self.REGISTRY, ident)
+
+    def test_independent_identity_nonexistent_is_rejected(self):
+        """Una identidad inexistente sigue rechazándose."""
+        ident = identity("no-such-runtime")
+        with self.assertRaises(ValueError):
+            ea.resolve_runtime(self.REGISTRY, ident)
 
 
 class ScopeAndBackendTests(unittest.TestCase):

@@ -53,6 +53,7 @@ from .compatibility_domain import (
 )
 from .hardware import HardwareSnapshot
 from .model_domain import Model, ModelArtifact
+from .runtime_backend_evidence import BackendEvidenceState, RuntimeBackendEvidence
 
 #: Capability names understood by the B8.1 model domain.
 _CAPABILITY_FIELDS = (
@@ -61,6 +62,23 @@ _CAPABILITY_FIELDS = (
     "vision",
     "embeddings",
     "tool_use",
+)
+
+# The strict result contract is consumed by the admission boundary as well as
+# this evaluator. Keep check identifiers here so completeness validation can
+# track the evaluator's actual fixed and conditional outputs.
+IDENTITY_CHECK_NAME = "artifact-model identity"
+FORMAT_CHECK_NAME = "artifact format support"
+ARCHITECTURE_CHECK_NAME = "model architecture support"
+RUNTIME_ARTIFACT_CHECK_NAME = "runtime artifact support"
+BACKEND_CHECK_NAME = "runtime backend support"
+CAPABILITY_CHECK_PREFIX = "model capability: "
+STRICT_BASE_CHECK_NAMES = (
+    IDENTITY_CHECK_NAME,
+    FORMAT_CHECK_NAME,
+    ARCHITECTURE_CHECK_NAME,
+    RUNTIME_ARTIFACT_CHECK_NAME,
+    BACKEND_CHECK_NAME,
 )
 
 
@@ -152,6 +170,7 @@ class EvaluationContext:
     backend: str | None = None
     hardware: HardwareSnapshot | None = None
     required_capabilities: tuple[str, ...] = ()
+    runtime_backend_evidence: RuntimeBackendEvidence | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.runtime, RuntimeKnowledge):
@@ -171,6 +190,12 @@ class EvaluationContext:
                 raise ValueError(
                     f"unknown capability for B8.1 taxonomy: {capability!r}")
         object.__setattr__(self, "required_capabilities", capabilities)
+        if self.runtime_backend_evidence is not None and type(
+            self.runtime_backend_evidence
+        ) is not RuntimeBackendEvidence:
+            raise ValueError(
+                "runtime_backend_evidence must be RuntimeBackendEvidence or None"
+            )
 
 
 def _observed(source: str, value: object) -> EvidenceItem:
@@ -206,21 +231,21 @@ def _check_identity(model: Model, artifact: ModelArtifact) -> CompatibilityCheck
     if model_id is not None and identifier is not None:
         if identifier == model_id:
             return CompatibilityCheck(
-                name="artifact-model identity",
+                name=IDENTITY_CHECK_NAME,
                 status=CheckStatus.PASSED,
                 expected=model_id,
                 observed=identifier,
                 evidence=evidence,
             )
         return CompatibilityCheck(
-            name="artifact-model identity",
+            name=IDENTITY_CHECK_NAME,
             status=CheckStatus.FAILED,
             expected=model_id,
             observed=identifier,
             evidence=evidence,
         )
     return CompatibilityCheck(
-        name="artifact-model identity",
+        name=IDENTITY_CHECK_NAME,
         status=CheckStatus.UNKNOWN,
         expected=model_id,
         observed=identifier,
@@ -236,7 +261,7 @@ def _check_format(
         artifact.format, knowledge.supported_formats,
         knowledge.unsupported_formats)
     return CompatibilityCheck(
-        name="artifact format support",
+        name=FORMAT_CHECK_NAME,
         status=status,
         expected=(artifact.format if status is CheckStatus.PASSED
                   else None) if status is not CheckStatus.FAILED else None,
@@ -271,7 +296,7 @@ def _check_architecture(
         source, value = "model.model_type", model_type
     expected = value if status is CheckStatus.PASSED else None
     return CompatibilityCheck(
-        name="model architecture support",
+        name=ARCHITECTURE_CHECK_NAME,
         status=status,
         expected=expected,
         observed=value,
@@ -293,7 +318,7 @@ def _check_runtime(
     else:
         status = CheckStatus.UNKNOWN
     return CompatibilityCheck(
-        name="runtime artifact support",
+        name=RUNTIME_ARTIFACT_CHECK_NAME,
         status=status,
         expected=(True if status is CheckStatus.PASSED else None)
         if status is not CheckStatus.FAILED else None,
@@ -313,11 +338,49 @@ def _check_backend(
     Hardware facts are never consulted here: GPU presence must not imply
     backend support.
     """
-    status = _tri_state(
+    static_status = _tri_state(
         context.backend, context.runtime.supported_backends,
         context.runtime.unsupported_backends)
+    evidence = context.runtime_backend_evidence
+    status = static_status
+    dynamic_status: CheckStatus | None = None
+    if evidence is not None:
+        if evidence.matches_evaluation(
+            context.runtime.name or "", context.backend
+        ):
+            dynamic_status = {
+                BackendEvidenceState.ANNOUNCED: CheckStatus.PASSED,
+                BackendEvidenceState.NOT_ANNOUNCED: CheckStatus.FAILED,
+                BackendEvidenceState.ENUMERATION_FAILED: CheckStatus.UNKNOWN,
+                BackendEvidenceState.ENUMERATION_UNKNOWN: CheckStatus.UNKNOWN,
+                BackendEvidenceState.INVALID: CheckStatus.UNKNOWN,
+            }[evidence.state]
+        else:
+            dynamic_status = CheckStatus.UNKNOWN
+        # Explicit static knowledge and dynamic capability may not silently
+        # contradict one another. Either direction remains a blocking failure.
+        if (
+            static_status is CheckStatus.FAILED
+            or dynamic_status is CheckStatus.FAILED
+        ):
+            status = CheckStatus.FAILED
+        elif dynamic_status is CheckStatus.PASSED:
+            status = CheckStatus.PASSED
+        # Unknown/invalid dynamic evidence never creates a pass. Existing
+        # static knowledge remains independently usable.
+    if evidence is None:
+        dynamic_relation = "absent"
+    elif dynamic_status is CheckStatus.UNKNOWN:
+        dynamic_relation = "incomplete_or_invalid"
+    elif (
+        static_status is CheckStatus.FAILED
+        or dynamic_status is CheckStatus.FAILED
+    ) and static_status is not dynamic_status:
+        dynamic_relation = "conflict"
+    else:
+        dynamic_relation = "consistent"
     return CompatibilityCheck(
-        name="runtime backend support",
+        name=BACKEND_CHECK_NAME,
         status=status,
         expected=(context.backend if status is CheckStatus.PASSED
                   else None) if status is not CheckStatus.FAILED else None,
@@ -330,6 +393,15 @@ def _check_backend(
             _observed(
                 "runtime.unsupported_backends",
                 ", ".join(context.runtime.unsupported_backends) or None),
+            _observed(
+                "runtime.dynamic_backend_evidence",
+                (
+                    evidence.state.value
+                    if evidence is not None
+                    and isinstance(evidence.state, BackendEvidenceState)
+                    else "invalid" if evidence is not None else None
+                )),
+            _observed("runtime.backend_evidence_relation", dynamic_relation),
         ),
     )
 
@@ -349,7 +421,7 @@ def _check_capabilities(
                   else CheckStatus.FAILED if value is False
                   else CheckStatus.UNKNOWN)
         checks.append(CompatibilityCheck(
-            name=f"model capability: {capability}",
+            name=f"{CAPABILITY_CHECK_PREFIX}{capability}",
             status=status,
             expected=(True if status is CheckStatus.PASSED else None)
             if status is not CheckStatus.FAILED else None,
@@ -394,7 +466,7 @@ def evaluate(
         status = CompatibilityStatus.INCOMPATIBLE
     elif any(
         check.status is CheckStatus.UNKNOWN
-        and check.name != "runtime artifact support"
+        and check.name != RUNTIME_ARTIFACT_CHECK_NAME
         for check in checks
     ):
         status = CompatibilityStatus.INSUFFICIENT_EVIDENCE
