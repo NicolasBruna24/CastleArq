@@ -315,12 +315,12 @@ class ServeIsNotReadOnlyTests(unittest.TestCase):
         # And it must consult the gate before doing so. The gate is reached
         # through ``self``, so look for the attribute as well as a bare name.
         self.assertTrue(
-            "_admit_or_respond" in names
-            or "_admit_or_respond" in {
+            "_prepare_run_or_respond" in names
+            or "_prepare_run_or_respond" in {
                 child.attr for child in ast.walk(functions["_handle_run"])
                 if isinstance(child, ast.Attribute)
             },
-            "_handle_run does not consult the admission gate",
+            "_handle_run does not resolve and admit the prepared execution",
         )
 
     def test_api_module_does_not_expose_a_status_only_surface(self):
@@ -426,8 +426,8 @@ class ExecutionGatePolicyTests(unittest.TestCase):
         help_text = _help_text()
         self.assertIn("strict evaluation admission as execute", help_text)
 
-    def test_execute_does_apply_strict_evaluation(self):
-        """The contrast that makes the divergence meaningful."""
+    def test_execute_routes_through_shared_resolution_and_evaluation_flow(self):
+        """The destination must be resolved and evaluated as one operation."""
         tree = ast.parse(_read(MAIN_PY))
         functions = {
             node.name: node
@@ -439,8 +439,9 @@ class ExecutionGatePolicyTests(unittest.TestCase):
             for child in ast.walk(functions["execute_command"])
             if isinstance(child, ast.Name)
         }
-        self.assertIn("evaluate_model_compatibility", names)
-        self.assertIn("to_admission", names)
+        self.assertIn("prepare_execute_evaluation", names)
+        self.assertIn("execute_model", names)
+        self.assertNotIn("evaluate_model_compatibility", names)
 
     def test_documentation_states_the_implemented_policy_in_both_languages(self):
         """README and --help must both describe the gate as active.

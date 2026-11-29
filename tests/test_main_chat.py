@@ -21,6 +21,7 @@ session is a fake, mirroring the Fase 4 CLI test style.
 
 from __future__ import annotations
 
+import hashlib
 import io
 from types import SimpleNamespace
 
@@ -32,7 +33,17 @@ from castlearq.chat import ChatProcessError
 from castlearq.compatibility import CompatibilityResult, CompatibilityStatus
 from castlearq.execution import ExecutableArtifact
 from castlearq.execute_model import EvaluationAdmission
+from castlearq.compatibility_domain import CheckStatus, CompatibilityStatus
 from castlearq.main import chat_model
+from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, to_admission
+from castlearq.evaluation_admission import apply_policy_to_admission
+from tests.evaluation_fixtures import evaluated_result
+
+
+def _admitting_evaluation(artifact):
+    """Evaluation result that projects to an admitting Admission via to_admission()."""
+    return evaluated_result("test-model", artifact=artifact)
+
 from castlearq.models import ArtifactSpec, ArtifactState, ModelSpec, Quantization
 from castlearq.runtimes import PromptInputMode, RuntimeCapability
 from castlearq.selection import RuntimeSelectionError, SelectionErrorCode
@@ -108,6 +119,8 @@ def pipeline(tmp_path, monkeypatch):
         repository="Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
         filename="model.gguf",
         format="GGUF",
+        backend="gguf",
+        content_id=hashlib.sha256(b"chat fixture").hexdigest(),
         state=ArtifactState.VERIFIED,
     )
     compatibility = CompatibilityResult(
@@ -135,7 +148,7 @@ def pipeline(tmp_path, monkeypatch):
         def __init__(self, store, models=None):
             pass
 
-        def resolve(self, model_id, *, quantization=None, filename=None):
+        def resolve(self, model_id, *, quantization=None, filename=None, artifact_id=None, content_id=None):
             return SimpleNamespace(model=model, artifact=artifact)
 
     class FakePreflight:
@@ -189,12 +202,12 @@ def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(
         main_module,
         "evaluate_model_compatibility",
-        lambda *args, **kwargs: SimpleNamespace(evaluation=SimpleNamespace(result=None)),
+        lambda *args, **kwargs: _admitting_evaluation(artifact),
     )
     monkeypatch.setattr(
         main_module,
         "to_admission",
-        lambda result: EvaluationAdmission(status="evaluated", verdict="compatible"),
+        lambda result: to_admission(result),
     )
     return SimpleNamespace(
         capability=capability,
@@ -341,7 +354,7 @@ def test_chat_resolution_failure_returns_1(pipeline, monkeypatch):
         def __init__(self, store, models=None):
             pass
 
-        def resolve(self, model_id, *, quantization=None, filename=None):
+        def resolve(self, model_id, *, quantization=None, filename=None, artifact_id=None, content_id=None):
             raise ModelArtifactResolutionError("model not found")
 
     # B9.88: the resolver now runs inside the application boundary.
@@ -465,7 +478,7 @@ def test_chat_delegates_session_opening_to_the_application_boundary(
 
 def test_chat_forwards_the_cli_admission_unchanged(pipeline, monkeypatch):
     """The admission the CLI mints is the exact object handed to the boundary."""
-    minted = EvaluationAdmission(status="evaluated", verdict="compatible")
+    minted = to_admission(_admitting_evaluation(pipeline.artifact))
     captured = {}
     real_open = main_module.open_chat_session
 
@@ -494,16 +507,16 @@ def test_chat_evaluates_compatibility_exactly_once(pipeline, monkeypatch):
 
     def counting_evaluate(*args, **kwargs):
         evaluations.append(1)
-        return SimpleNamespace(evaluation=SimpleNamespace(result=None))
+        return _admitting_evaluation(pipeline.artifact)
 
     def counting_to_admission(result):
         admissions.append(1)
-        return EvaluationAdmission(status="evaluated", verdict="compatible")
+        return apply_policy_to_admission(result)
 
     monkeypatch.setattr(
         main_module, "evaluate_model_compatibility", counting_evaluate
     )
-    monkeypatch.setattr(main_module, "to_admission", counting_to_admission)
+    monkeypatch.setattr(main_module, "apply_policy_to_admission", counting_to_admission)
 
     code, _ = run_chat(pipeline, ["hello", "/exit"])
 

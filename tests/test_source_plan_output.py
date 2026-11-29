@@ -161,7 +161,7 @@ class VocabularyCoherenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = ModelStore(Path(directory) / "models")
             for model_id in claimed:
-                spec = _artifact(model_id=model_id, state=ArtifactState.VERIFIED)
+                spec = _artifact(model_id=model_id, state=ArtifactState.VERIFIED, backend="gguf")
                 manifest = store.save_manifest(spec)
                 # The resolver only accepts an artifact that is present on
                 # disk (castlearq/resolver.py:91-109); a manifest alone resolves to

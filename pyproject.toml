@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "castlearq"
-version = "0.6.2"
-description = "Check whether a local GGUF model can run on your llama.cpp runtime, see the evidence, and refuse to run what it cannot justify."
+version = "0.7.0"
+description = "Manage and run local GGUF and OpenVINO models on Linux with compatibility evidence and explicit admission."
 requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "Nicolás Bruna", email = "brunafuentealba@gmail.com" }]
@@ -34,6 +34,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
@@ -89,3 +90,4 @@ exclude = ["config*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]

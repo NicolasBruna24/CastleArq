@@ -95,7 +95,19 @@ class OpenVINOConversionService:
                 if p==entry_xml: continue
                 aux.append(p.name); checksums[p.name]=_sha256(p)
             aux_tuple=tuple(sorted(set(aux)))
-            spec=ArtifactSpec(model_id=model,source="openvino-export",repository=model,filename=entry_xml.name,format="OpenVINO IR",quantization="FP16" if precision=="fp16" else precision.upper(),revision=revision,files=aux_tuple,file_checksums={k:checksums[k] for k in aux_tuple if k in checksums})
+            spec = ArtifactSpec(
+                model_id=model,
+                source="openvino-export",
+                repository=model,
+                filename=entry_xml.name,
+                format="OpenVINO IR",
+                backend="openvino",
+                quantization="FP16" if precision == "fp16" else precision.upper(),
+                sha256=_sha256(entry_xml),
+                revision=revision,
+                files=aux_tuple,
+                file_checksums={name: checksums[name] for name in aux_tuple},
+            )
             managed=self.store.artifact_directory(spec)
             managed.mkdir(parents=True,exist_ok=True)
             for p in all_files:

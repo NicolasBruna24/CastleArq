@@ -1,5 +1,4 @@
 """OpenVINO GenAI inference service for CastleArq Core."""
-
 from __future__ import annotations
 
 import hashlib
@@ -11,7 +10,18 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from castlearq.model_store import ModelStore, StoredArtifact
+from castlearq.execution import RuntimeMetrics
 from castlearq.models import ArtifactState
+from castlearq.execution_preparation import AdmissionDeniedError
+from castlearq.openvino_admission import OpenVINOAdmission
+from castlearq.openvino_admission_linkage import _identity_digest
+from castlearq.openvino_preparation import (
+    OpenVINOExecutionPreparation,
+    OpenVINOPreparationError,
+    prepare_openvino_execution,
+)
+from castlearq.openvino_resolution import OpenVINOArtifactIdentity
+from castlearq.runtime_metrics import normalize_openvino_chat_metrics
 
 
 class OpenVINOInferenceError(Exception):
@@ -32,6 +42,17 @@ class PipelineInitError(OpenVINOInferenceError):
 
 class GenerationError(OpenVINOInferenceError):
     pass
+
+
+class OpenVINOGenerationCancelled(OpenVINOInferenceError):
+    """The streamer returned CANCEL and the SDK returned from generation."""
+
+
+class AdmissionError(OpenVINOInferenceError):
+    """Error cuando la admisión no es válida o no coincide con el artefacto."""
+    pass
+
+
 def _extract_generated_text(result) -> str:
     """Extract the first generated text from an OpenVINO GenAI result."""
     if isinstance(result, str):
@@ -90,6 +111,7 @@ class OpenVINOGenerationResult:
     available_devices: tuple[str, ...] | None = None
     physical_telemetry: dict | None = None
     finish_reason: str | None = None
+    metrics: RuntimeMetrics | None = None
 
 
 class PipelineFactory(Protocol):
@@ -260,50 +282,165 @@ class OpenVINOInferenceService:
             self._available_devices = None
         return self._available_devices
 
+    def _load_prepared_pipeline(self, preparation: OpenVINOExecutionPreparation):
+        if self._service_closed:
+            raise GenerationError("OpenVINO InferenceService is closed")
+        model_dir = preparation.manifest_path.parent
+        spec = preparation.artifact
+        self._validate_artifact_files(model_dir, spec)
+        key = (
+            preparation.manifest_path, preparation.device,
+            _identity_digest(preparation.identity),
+        )
+        if self._pipeline is not None and self._pipeline_key == key:
+            return self._pipeline
+
+        self._validate_integrated_tokenizer(model_dir, spec)
+        factory = self._build_pipeline_factory()
+        try:
+            pipeline = factory(str(model_dir), preparation.device)
+        except Exception as exc:
+            self._pipeline = None
+            self._pipeline_key = None
+            raise PipelineInitError(str(exc)) from exc
+        self._pipeline = pipeline
+        self._pipeline_key = key
+        return pipeline
+
+    def _chat_history(self, history: tuple[tuple[str, str], ...], prompt: str):
+        messages = self._load_genai().ChatHistory()
+        for user_text, assistant_text in history:
+            messages.append({"role": "user", "content": user_text})
+            messages.append({"role": "assistant", "content": assistant_text})
+        messages.append({"role": "user", "content": prompt})
+        return messages
+
+    def initialize_chat(
+        self,
+        admission: OpenVINOAdmission,
+        identity: OpenVINOArtifactIdentity,
+        *,
+        device: str,
+        history: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        preparation = prepare_openvino_execution(
+            admission, identity, device, self._model_store
+        )
+        with self._pipeline_lock:
+            pipeline = self._load_prepared_pipeline(preparation)
+            try:
+                probe = self._chat_history(history, "Hello")
+                rendered = pipeline.get_tokenizer().apply_chat_template(probe, True)
+                if not rendered.strip():
+                    raise ValueError("OpenVINO chat template produced no prompt")
+            except Exception as exc:
+                raise PipelineInitError(str(exc)) from exc
+
+    def supports_chat_cancellation(self) -> bool:
+        genai = self._load_genai()
+        streamer = getattr(genai, "StreamerBase", None)
+        status = getattr(genai, "StreamingStatus", None)
+        return (streamer is not None and hasattr(status, "CANCEL")
+                and hasattr(status, "RUNNING"))
+
     def generate(
         self,
+        admission: OpenVINOAdmission,
+        expected_identity: OpenVINOArtifactIdentity,
         manifest_path: Path,
         prompt: str,
         *,
         device: str = "CPU",
         max_new_tokens: int = 8,
+        model_store: ModelStore | None = None,
+        history: tuple[tuple[str, str], ...] | None = None,
+        cancellation: threading.Event | None = None,
     ) -> OpenVINOGenerationResult:
         if not isinstance(max_new_tokens, int) or max_new_tokens <= 0:
             raise ValueError("max_new_tokens must be a positive integer")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty")
+        if cancellation is not None and (device != "CPU" or history is None):
+            raise ValueError("OpenVINO cancellation requires a CPU chat turn")
+
+        # 0. Validar que se proporcionaron admission e identidad explícitamente
+        if admission is None:
+            raise AdmissionDeniedError(
+                "OpenVINO admission denied: no admission was supplied; "
+                "deny-by-default applies"
+            )
+        if expected_identity is None:
+            raise AdmissionDeniedError(
+                "OpenVINO admission denied: no artifact identity was supplied; "
+                "deny-by-default applies"
+            )
+
+        # 1. Validar admisión y preparar ejecución (resuelve y verifica identidad)
+        if model_store is None:
+            model_store = self._model_store
+        preparation = prepare_openvino_execution(
+            admission, expected_identity, device, model_store
+        )
+
+        # 2. Verificar que el manifest_path solicitado coincide con el preparado
+        if manifest_path != preparation.manifest_path:
+            raise OpenVINOPreparationError(
+                "Manifest path mismatch: the manifest path does not match the "
+                "prepared artifact path."
+            )
+
         with self._pipeline_lock:
-            # The service is closed: reject any new operation, including calls
-            # that were already waiting for the pipeline lock.
-            if self._service_closed:
-                raise GenerationError("OpenVINO InferenceService is closed")
-            artifact = self._resolve_artifact(manifest_path)
-            model_dir = manifest_path.parent
-            spec = getattr(artifact, "artifact", artifact)
-            self._validate_artifact_files(model_dir, spec)
-            self._validate_integrated_tokenizer(model_dir, spec)
-            factory = self._build_pipeline_factory()
-            key = (str(model_dir), device)
-            if self._pipeline is not None and self._pipeline_key == key:
-                pipeline = self._pipeline
-            else:
-                try:
-                    pipeline = factory(model_dir, device)
-                except Exception as exc:
-                    self._pipeline = None
-                    self._pipeline_key = None
-                    raise PipelineInitError(str(exc)) from exc
-                self._pipeline = pipeline
-                self._pipeline_key = key
+            pipeline = self._load_prepared_pipeline(preparation)
             try:
-                result = pipeline.generate(prompt, max_new_tokens=max_new_tokens)
+                inputs = prompt if history is None else self._chat_history(history, prompt)
+                if cancellation is None:
+                    result = pipeline.generate(inputs, max_new_tokens=max_new_tokens)
+                else:
+                    result = self._generate_cancellable(pipeline, inputs, max_new_tokens, cancellation)
                 text = _extract_generated_text(result)
+                if history is not None and not text.strip():
+                    raise GenerationError("OpenVINO chat generation returned empty text")
                 finish_reason = _extract_finish_reason(result)
+            except OpenVINOGenerationCancelled:
+                raise
             except Exception as exc:
                 raise GenerationError(str(exc)) from exc
             before = sample_xe_telemetry()
             after = sample_xe_telemetry()
-            return OpenVINOGenerationResult(text=text, device=device, requested_backend=device, initialization_status="ok", effective_device="unverified", requested_device=device, available_devices=self._available_openvino_devices(), physical_telemetry={"before": before, "after": after}, finish_reason=finish_reason)
+            return OpenVINOGenerationResult(
+                text=text,
+                device=device,
+                requested_backend=device,
+                initialization_status="ok",
+                effective_device="unverified",
+                requested_device=device,
+                available_devices=self._available_openvino_devices(),
+                physical_telemetry={"before": before, "after": after},
+                finish_reason=finish_reason,
+                metrics=normalize_openvino_chat_metrics(result) if device == "CPU" and history is not None else None,
+            )
+
+    def _generate_cancellable(self, pipeline, inputs, max_new_tokens: int, cancellation: threading.Event):
+        genai = self._load_genai()
+        status = genai.StreamingStatus
+        acknowledged = threading.Event()
+
+        class CancellationStreamer(genai.StreamerBase):
+            def write(self, token):
+                if cancellation.is_set():
+                    acknowledged.set()
+                    return status.CANCEL
+                return status.RUNNING
+
+            def end(self):
+                pass
+
+        result = pipeline.generate(inputs, max_new_tokens=max_new_tokens, streamer=CancellationStreamer())
+        if acknowledged.is_set():
+            if _extract_finish_reason(result) != "NONE":
+                raise GenerationError("OpenVINO returned an unexpected finish reason after CANCEL")
+            raise OpenVINOGenerationCancelled("OpenVINO generation cancelled")
+        return result
 
     def close(self) -> None:
         # Close the pipeline reference exactly once, even with concurrent calls.

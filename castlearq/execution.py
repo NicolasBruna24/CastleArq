@@ -30,6 +30,7 @@ from .downloads.inspection import ArtifactFilesystemInspector, ArtifactFilesyste
 from .model_store import ModelStore, UnsafePathError
 from .models import ArtifactSpec
 from .offload_evidence import GpuOffloadEvidence
+from .runtime_devices import PhysicalDeviceIdentity, RuntimeDevice
 
 
 class ExecutionError(Exception):
@@ -38,6 +39,20 @@ class ExecutionError(Exception):
 
 class InvalidExecutionRequestError(ExecutionError):
     """Raised when an execution request cannot be used safely."""
+
+
+DEFAULT_MAX_TOKENS = 256
+
+
+def validate_max_tokens(value: object) -> int | None:
+    """Validate an optional generation limit, rejecting bool-as-int values."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_tokens must be an integer")
+    if value <= 0:
+        raise ValueError("max_tokens must be greater than zero")
+    return value
 
 
 class PreflightErrorCode(str, Enum):
@@ -235,17 +250,19 @@ class ExecutionTarget:
 
     ``runtime`` and ``backend`` name the target that the selector chose. The
     optional ``requested_backend`` and ``requested_device_argument`` record
-    that choice as it was requested from the runtime, i.e. the backend
-    CastleArq selected and the device argument its capability maps that
-    backend to. These are requested-target provenance only; a missing value
-    is explicit ``None`` and never a fabricated default, and they are not a
-    claim about which device actually performed the work.
+    that choice as it was requested from the runtime. ``runtime_device`` is
+    the enumerated reference, while ``required_physical_identity`` is a
+    separate caller requirement; neither is proof that the eventual process
+    used the hardware. Actual runtime reports and sysfs correlation are kept
+    in execution evidence.
     """
 
     runtime: str
     backend: str
     requested_backend: str | None = None
     requested_device_argument: str | None = None
+    runtime_device: RuntimeDevice | None = None
+    required_physical_identity: PhysicalDeviceIdentity | None = None
 
 
 @dataclass(frozen=True)
@@ -260,6 +277,11 @@ class ExecutionRequest:
     prompt: str
     target: ExecutionTarget | None = None
     timeout_seconds: float | None = None
+    # None leaves generation length to the selected runtime's default.
+    max_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_max_tokens(self.max_tokens)
 
 
 @dataclass(frozen=True)
@@ -290,6 +312,8 @@ class RuntimeMetricSource(str, Enum):
     """Origin of optional runtime-reported performance metrics."""
 
     LLAMA_HUMAN_OUTPUT = "llama_human_output"
+    LLAMA_SERVER_JSON = "llama_server_json"
+    OPENVINO_GENAI = "openvino_genai"
     UNAVAILABLE = "unavailable"
 
 
@@ -304,15 +328,27 @@ class RuntimeMetrics:
     load_time_seconds: float | None = None
     total_time_seconds: float | None = None
     source: RuntimeMetricSource = RuntimeMetricSource.UNAVAILABLE
+    generation_time_seconds: float | None = None
+    input_tokens: int | None = None
+    ttft_seconds: float | None = None
+    tpot_seconds: float | None = None
+    inference_time_seconds: float | None = None
+    request_time_seconds: float | None = None
 
     def __post_init__(self) -> None:
         _validate_metric_value("prompt_tokens", self.prompt_tokens, int)
         _validate_metric_value("generated_tokens", self.generated_tokens, int)
+        _validate_metric_value("input_tokens", self.input_tokens, int)
         for name, value in (
             ("prompt_tokens_per_second", self.prompt_tokens_per_second),
             ("generation_tokens_per_second", self.generation_tokens_per_second),
+            ("generation_time_seconds", self.generation_time_seconds),
             ("load_time_seconds", self.load_time_seconds),
             ("total_time_seconds", self.total_time_seconds),
+            ("ttft_seconds", self.ttft_seconds),
+            ("tpot_seconds", self.tpot_seconds),
+            ("inference_time_seconds", self.inference_time_seconds),
+            ("request_time_seconds", self.request_time_seconds),
         ):
             _validate_metric_value(name, value, (int, float))
         if not isinstance(self.source, RuntimeMetricSource):
@@ -340,6 +376,10 @@ def validate_execution_request(request: ExecutionRequest) -> None:
         raise InvalidExecutionRequestError("Execution request artifact is invalid")
     if not isinstance(request.prompt, str) or not request.prompt.strip():
         raise InvalidExecutionRequestError("Execution request prompt must not be empty")
+    try:
+        validate_max_tokens(request.max_tokens)
+    except ValueError as error:
+        raise InvalidExecutionRequestError(str(error)) from error
     if request.target is not None:
         if (
             not isinstance(request.target, ExecutionTarget)

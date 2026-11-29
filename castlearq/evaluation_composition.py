@@ -59,9 +59,10 @@ from .evaluation_pipeline import StrictEvaluation, evaluate_strict
 from .models import ArtifactSpec, ModelSpec
 from .observation_knowledge import IntegrationResult
 from .runtime_artifact_evidence import RuntimeArtifactEvidence
+from .runtime_backend_evidence import RuntimeBackendEvidence
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
-    from .runtimes import RuntimeCapability
+    from .runtime_identity import RuntimeIdentity
 
 
 def compose_evaluation(
@@ -69,12 +70,13 @@ def compose_evaluation(
     registry: KnowledgeRegistry,
     spec: ModelSpec,
     artifact: ArtifactSpec,
-    capability: RuntimeCapability,
+    capability: RuntimeIdentity,
     backend: str | None = None,
     required_capabilities: tuple[str, ...] = (),
     scope: KnowledgeScope | None = None,
     physical_evidence: object | None = None,
     runtime_artifact_evidence: RuntimeArtifactEvidence | None = None,
+    runtime_backend_evidence: RuntimeBackendEvidence | None = None,
 ) -> StrictEvaluation:
     """Assemble one Evaluation from the Q-8 delivery and caller-declared values.
 
@@ -129,4 +131,5 @@ def compose_evaluation(
         scope=scope,
         physical_evidence=physical_evidence,
         runtime_artifact_evidence=runtime_artifact_evidence,
+        runtime_backend_evidence=runtime_backend_evidence,
     )

@@ -41,6 +41,7 @@ class ModelArtifactResolverTests(unittest.TestCase):
             repository="Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
             filename=filename,
             format="GGUF",
+            backend="gguf",
             quantization=filename.removesuffix(".gguf").rsplit(".", 1)[-1],
             state=state,
         )

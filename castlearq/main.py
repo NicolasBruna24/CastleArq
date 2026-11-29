@@ -18,11 +18,14 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from .api import serve
+from .api import APIConfigurationError, serve
+from .runtime_artifact_observer import LlamaServerLoadObserver, RuntimeObservationError, ServerVulkanTarget
 from .run_service import (
     ChatDependencies,
     ChatLaunchFailedError,
@@ -37,7 +40,13 @@ from .run_service import (
     run_once,
 )
 from .compatibility import CompatibilityConfig, CompatibilityStatus, assess_model, load_config, recommend_models
-from .execution import ArtifactExecutionPreflight, ArtifactPreflightError, ExecutableArtifact, PreflightErrorCode
+from .execution import (
+    ArtifactExecutionPreflight,
+    ArtifactPreflightError,
+    ExecutableArtifact,
+    PreflightErrorCode,
+    validate_max_tokens,
+)
 from . import gpu_diagnosis
 from . import json_output
 from .gpu_diagnosis import (
@@ -135,12 +144,16 @@ from .execute_model import (
     ExecuteAdmissionDeniedError,
     ExecutePreparationError,
     execute_model,
+    validate_execution_backend,
+    validate_execution_timeout,
 )
+from .execution_flow import prepare_execute_evaluation
 from .evaluate_compatibility import (
     EvaluateCompatibilityDependencies,
     evaluate_model_compatibility,
     to_admission,
 )
+from .evaluation_admission import apply_policy_to_admission
 from .compatibility_report import (
     evaluation_report,
     format_evaluation_report,
@@ -206,6 +219,7 @@ def _json_detect_payload(hardware, runtimes, backends, runtime, backend) -> dict
                 "vendor": _json_observed_text(gpu.vendor),
                 "pci_id": _json_observed(gpu.pci_id),
                 "device_id": _json_observed(gpu.device_id),
+                "pci_address": _json_observed(gpu.pci_address),
                 "driver": _json_observed_text(gpu.driver),
                 "vram_bytes": _json_observed(gpu.vram_bytes),
                 "vram_available_bytes": _json_observed(
@@ -270,6 +284,7 @@ def print_detection(*, as_json: bool = False) -> None:
             print(f"  {gpu.name}")
             print(f"  Vendor: {gpu.vendor}")
             print(f"  PCI ID: {gpu.pci_id or 'Unknown'}")
+            print(f"  PCI Address: {gpu.pci_address or 'Unknown'}")
             print(f"  Driver: {gpu.driver}")
             print(f"  VRAM: {_format_mib(gpu.vram_gib)}")
             print(f"  VRAM available: {_format_mib(gpu.vram_available_gib)}")
@@ -2072,7 +2087,7 @@ def _admit_for_preparation(
             file=sys.stderr,
         )
         return None
-    return to_admission(result)
+    return apply_policy_to_admission(result).admission
 
 
 def run_model(
@@ -2412,6 +2427,9 @@ def execute_command(
     *,
     quantization: str | None = None,
     filename: str | None = None,
+    max_tokens: int | None = None,
+    backend: str | None = None,
+    timeout_seconds: float | None = None,
     out=None,
     err=None,
     model_store=None,
@@ -2434,6 +2452,17 @@ def execute_command(
     """
     out = out if out is not None else sys.stdout
     err = err if err is not None else sys.stderr
+    try:
+        max_tokens = validate_max_tokens(max_tokens)
+    except ValueError as error:
+        print(f"Invalid max_tokens: {error}", file=err)
+        return 2
+    try:
+        backend = validate_execution_backend(backend)
+        timeout_seconds = validate_execution_timeout(timeout_seconds)
+    except ValueError as error:
+        print(f"Invalid execute option: {error}", file=err)
+        return 2
     if not model_id or prompt is None or not prompt.strip():
         print(
             "Usage: python3 -m castlearq.main execute <model-id> <prompt>",
@@ -2443,14 +2472,16 @@ def execute_command(
 
     dependencies = compose_execute_model_dependencies(model_store=model_store)
     try:
-        evaluation_result = evaluate_model_compatibility(
+        prepared_evaluation = prepare_execute_evaluation(
             model_id,
             quantization=quantization,
             filename=filename,
-            dependencies=EvaluateCompatibilityDependencies(model_store=model_store),
+            backend_preference=backend,
+            dependencies=dependencies,
         )
     except (
         ModelArtifactResolutionError,
+        ExecutePreparationError,
         RuntimeError,
         ValueError,
         OSError,
@@ -2466,14 +2497,11 @@ def execute_command(
         #   * execution is still fail-closed (no admission is minted, so the
         #     Execute gate cannot admit), preserving deny-by-default for the
         #     cases that really are decisions.
-        print(
-            f"Compatibility evaluation error: {type(error).__name__}: {error}",
-            file=err,
-        )
-        evaluation_result = None
-        admission = to_admission(None)
-    else:
-        admission = to_admission(evaluation_result)
+        print(f"Execute preparation error: {type(error).__name__}: {error}", file=err)
+        return 1
+
+    evaluation_result = prepared_evaluation.evaluation
+    admission = prepared_evaluation.admission
 
     try:
         result = execute_model(
@@ -2481,7 +2509,10 @@ def execute_command(
             prompt=prompt,
             quantization=quantization,
             filename=filename,
-            admission=admission,
+            timeout_seconds=timeout_seconds,
+            max_tokens=max_tokens,
+            backend_preference=backend,
+            prepared_evaluation=prepared_evaluation,
             dependencies=dependencies,
         )
     except (ExecutePreparationError, ExecuteAdmissionDeniedError) as error:
@@ -2507,12 +2538,6 @@ def execute_command(
             print(f"Warning: {warning}", file=err)
         _print_execution_summary(result, err=err)
         return 0
-    if result.stderr:
-        print(
-            result.stderr,
-            file=err,
-            end="" if result.stderr.endswith("\n") else "\n",
-        )
     if result.error is not None:
         print(f"Execute error: {result.error.message}", file=err)
     for warning in result.warnings:
@@ -2540,6 +2565,26 @@ def _print_execution_summary(result, *, err) -> None:
         return
     requested_backend = getattr(diagnostics, "requested_backend", None)
     print(f"Requested backend: {requested_backend or 'unavailable'}", file=err)
+    runtime_device = getattr(evidence, "runtime_device", None)
+    if runtime_device is not None:
+        print(f"Device identifier: {getattr(runtime_device, 'identifier', None) or 'unknown'}", file=err)
+        name = getattr(runtime_device, "name", None)
+        print(f"Device reported: {name or 'unknown'}", file=err)
+        identity = getattr(runtime_device, "physical_identity", None)
+        identity_status = getattr(identity, "status", None) if identity is not None else None
+        identity_status = getattr(identity_status, "value", identity_status)
+        identity_status = str(identity_status or "unknown").upper()
+        print(f"Physical identity: {identity_status}", file=err)
+        if identity is not None:
+            bdf = getattr(identity, "pci_bdf", None)
+            vendor = getattr(identity, "vendor_id", None)
+            device = getattr(identity, "device_id", None)
+            if bdf:
+                print(f"PCI BDF: {bdf}", file=err)
+            if vendor or device:
+                print(f"PCI vendor/device: {vendor or 'unknown'}/{device or 'unknown'}", file=err)
+    elif requested_backend and str(requested_backend).upper() == "VULKAN":
+        print("Device: unknown (no selection reported)", file=err)
     elapsed = getattr(diagnostics, "elapsed_seconds", None)
     if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
         print("Elapsed: unavailable", file=err)
@@ -2548,6 +2593,11 @@ def _print_execution_summary(result, *, err) -> None:
     if evidence is None:
         print("GPU placement: unavailable", file=err)
         return
+    placement = getattr(getattr(evidence, "placement", None), "value", None)
+    if placement in {"complete", "partial", "none"}:
+        label = {"complete": "FULL", "partial": "PARTIAL", "none": "NONE"}[placement]
+    else:
+        label = "UNKNOWN"
     status = str(getattr(getattr(evidence, "status", ""), "value", getattr(evidence, "status", "")) or "")
     if status == "confirmed":
         layers = ""
@@ -2563,14 +2613,14 @@ def _print_execution_summary(result, *, err) -> None:
                 f" [runtime: {version}]" if version else "",
             )
         )
-        print(f"GPU placement: confirmed{layers}{detail}", file=err)
+        print(f"GPU placement: {label}{layers}{detail}", file=err)
         print(
             "Note: runtime-reported layer placement, not measured GPU utilization.",
             file=err,
         )
         return
     if status == "not_confirmed":
-        print("GPU placement: not_confirmed", file=err)
+        print(f"GPU placement: {label}", file=err)
         return
     category = getattr(evidence, "evidence_category", None)
     category = str(getattr(category, "value", category) or "")
@@ -2639,8 +2689,8 @@ def compatibility_command(
     * it does not modify the ModelStore -- it only reads it, through the same
       use case ``execute`` uses;
     * it creates no persistent state and writes no session or manifest;
-    * it does not alter evaluation policy: it reuses ``to_admission`` for the
-      exit code only, exactly as ``execute`` does;
+    * it applies the same operational policy as ``execute`` and reports the
+      resulting admission without executing the model;
     * an explicit ``backend`` (when given) is forwarded verbatim to the use
       case; it is never detected, defaulted or validated physically.
 
@@ -2699,9 +2749,11 @@ def compatibility_command(
             )
         return 1
 
-    # Reuse the existing fail-closed projection for the exit code. This does
-    # not change policy; it only reports what `execute` would decide.
-    admission = to_admission(result)
+    # Compatibility reporting uses the exact policy path used by execution.
+    # This reports the final admission while preserving the factual evaluation
+    # separately; it never starts the runtime.
+    policy_outcome = apply_policy_to_admission(result)
+    admission = policy_outcome.admission
     exit_code = 0 if admission.status == "evaluated" and admission.verdict in (
         "compatible",
         "compatible_with_conditions",
@@ -2715,9 +2767,25 @@ def compatibility_command(
                 "status": admission.status,
                 "verdict": admission.verdict,
             },
+            "policy": (
+                None
+                if policy_outcome.policy_diagnostics is None
+                else {
+                    "policy_id": policy_outcome.policy_diagnostics.policy_id,
+                    "reasons": policy_outcome.policy_diagnostics.reasons,
+                }
+            ),
         }
         return _emit_json_envelope("compatibility", exit_code, payload, out=out)
     print(format_evaluation_report(result), file=out)
+    print("\nOperational admission", file=out)
+    print(f"  Status: {admission.status}", file=out)
+    print(f"  Verdict: {admission.verdict or 'unknown'}", file=out)
+    diagnostics = policy_outcome.policy_diagnostics
+    if diagnostics is not None:
+        print(f"  Policy: {diagnostics.policy_id}", file=out)
+        for reason in diagnostics.reasons:
+            print(f"  Reason: {reason.code}: {reason.message}", file=out)
     return exit_code
 
 
@@ -3116,17 +3184,18 @@ def _json_runtime_payload(resolved) -> dict:
             if capability is None
             else {
                 "name": capability.name,
-                "executable_path": _json_observed(capability.executable_path),
-                "version": _json_observed(capability.version),
-                "available": capability.available,
-                "reason": capability.reason,
-                "supports_one_shot": capability.supports_one_shot,
-                "supported_formats": list(capability.supported_formats),
-                "supported_backends": list(capability.supported_backends),
+                "executable_path": _json_observed(getattr(capability, "executable_path", None)),
+                "version": _json_observed(getattr(capability, "version", None)),
+                "available": getattr(capability, "available", None),
+                "reason": getattr(capability, "reason", None),
+                "supports_one_shot": getattr(capability, "supports_one_shot", False),
+                "supported_formats": list(getattr(capability, "supported_formats", ())),
+                "supported_backends": list(getattr(capability, "supported_backends", ())),
                 "prompt_input_modes": [
-                    mode.value for mode in capability.prompt_input_modes
+                    mode.value
+                    for mode in getattr(capability, "prompt_input_modes", ())
                 ],
-                "compatibility_names": list(capability.compatibility_names),
+                "compatibility_names": list(getattr(capability, "compatibility_names", ())),
             }
         ),
     }
@@ -3169,6 +3238,11 @@ def serve_command(
     host: str | None = None,
     port: int | None = None,
     model_store: ModelStore | None = None,
+    *,
+    llama_server: str | None = None,
+    llama_server_sha256: str | None = None,
+    observed_content_id: str | None = None,
+    observed_vulkan: list[str] | None = None,
 ) -> int:
     """Start the HTTP API server (loopback-only).
 
@@ -3201,11 +3275,36 @@ def serve_command(
     uses it for listing, resolution and evaluation. HTTP execution keeps its
     own ratified composition (B9.52), which B9.74 does not touch.
     """
-    return serve(
-        host=host or "127.0.0.1",
-        port=8000 if port is None else port,
-        model_store=model_store,
-    )
+    host = host or "127.0.0.1"
+    port = 8000 if port is None else port
+    if all(value is None for value in (llama_server, llama_server_sha256, observed_content_id, observed_vulkan)):
+        return serve(host=host, port=port, model_store=model_store)
+
+    if not llama_server or not llama_server_sha256 or not observed_content_id:
+        print("serve requires --llama-server, --llama-server-sha256 and --observed-content-id together", file=sys.stderr)
+        return 2
+    if not all(re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+               for digest in (llama_server_sha256, observed_content_id)):
+        print("serve requires SHA-256 hex digests for --llama-server-sha256 and --observed-content-id", file=sys.stderr)
+        return 2
+    try:
+        observer_options = {}
+        if observed_vulkan is not None:
+            device, pci, icd, plugin_sha256 = observed_vulkan
+            observer_options["vulkan_target"] = ServerVulkanTarget(device, pci, Path(icd), plugin_sha256)
+        context_max = os.environ.get("CASTLEARQ_CHAT_CONTEXT_MAX")
+        if context_max is not None:
+            if not re.fullmatch(r"[0-9]{1,10}", context_max):
+                raise ValueError("CASTLEARQ_CHAT_CONTEXT_MAX must be an integer token count")
+            observer_options["chat_context_max"] = int(context_max)
+        observer = LlamaServerLoadObserver(llama_server, llama_server_sha256, **observer_options)
+        return serve(
+            host=host, port=port, model_store=model_store,
+            server_load_observer=observer, observed_content_id=observed_content_id.lower(),
+        )
+    except (RuntimeObservationError, APIConfigurationError, OSError, ValueError) as error:
+        print(f"Cannot start configured serve: {error}", file=sys.stderr)
+        return 2
 
 
 def store_command(
@@ -3453,6 +3552,13 @@ def main() -> int:
         type=int,
         help="TCP port for serve (default 8000)",
     )
+    parser.add_argument("--llama-server", help="absolute path to the observed llama-server executable for serve")
+    parser.add_argument("--llama-server-sha256", help="expected SHA-256 of --llama-server")
+    parser.add_argument("--observed-content-id", help="GGUF SHA-256 eligible for observed execution in serve")
+    parser.add_argument(
+        "--observed-vulkan", nargs=4, metavar=("DEVICE", "PCI", "ICD", "PLUGIN_SHA256"),
+        help="configure a single verified Vulkan target for observed /v1/run",
+    )
     parser.add_argument(
         "--quantization",
         help="quantization level to select for download, execute, compatibility, run or chat",
@@ -3462,11 +3568,23 @@ def main() -> int:
         help="exact artifact filename to select for download, execute, compatibility, run or chat",
     )
     parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help=(
+            "maximum tokens generated by 'execute' (positive integer; "
+            "if omitted, use the llama.cpp runtime default)"
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="execution timeout in seconds for 'execute'",
+    )
+    parser.add_argument(
         "--backend",
         help=(
-            "explicit execution backend for 'compatibility' (e.g. CPU, Vulkan); "
-            "evaluated against declared knowledge only, never detected or "
-            "assumed, and never validated physically"
+            "explicit backend for 'execute' or 'compatibility' (CPU, Vulkan, SYCL)"
         ),
     )
     parser.add_argument(
@@ -3649,7 +3767,7 @@ def main() -> int:
         "import": ("label",),
         "import-openvino": ("precision", "revision"),
         "run": ("prompt", "quantization", "filename"),
-        "execute": ("quantization", "filename"),
+        "execute": ("quantization", "filename", "max_tokens", "backend", "timeout"),
         "train": (
             "base_model",
             "dataset",
@@ -3701,12 +3819,18 @@ def main() -> int:
         "import-openvino",
     )
     for flag in ("prompt", "quantization", "filename", "label", "limit", "cursor",
-                 "backend", "precision"):
+                 "backend", "precision", "timeout"):
         if getattr(args, flag) is not None and flag not in supported_flags[args.command]:
             parser.error(f"--{flag} is not valid for command '{args.command}'")
-    for flag in ("host", "port"):
+    if args.command == "execute":
+        try:
+            validate_execution_backend(args.backend)
+            validate_execution_timeout(args.timeout)
+        except ValueError as error:
+            parser.error(str(error))
+    for flag in ("host", "port", "llama_server", "llama_server_sha256", "observed_content_id"):
         if getattr(args, flag) is not None and args.command != "serve":
-            parser.error(f"--{flag} is not valid for command '{args.command}'")
+            parser.error(f"--{flag.replace('_', '-')} is not valid for command '{args.command}'")
     # B9.99 (B3): the admitted-model options belong to the admitted command
     # only. Dashes in argparse map to underscores in `args`.
     for flag in (
@@ -3882,6 +4006,9 @@ def main() -> int:
             args.repository,
             quantization=args.quantization,
             filename=args.filename,
+            max_tokens=args.max_tokens,
+            backend=args.backend,
+            timeout_seconds=args.timeout,
             model_store=model_store,
         )
     elif args.command == "train":
@@ -3907,7 +4034,10 @@ def main() -> int:
         )
     elif args.command == "serve":
         return serve_command(
-            host=args.host, port=args.port, model_store=model_store
+            host=args.host, port=args.port, model_store=model_store,
+            llama_server=args.llama_server, llama_server_sha256=args.llama_server_sha256,
+            observed_content_id=args.observed_content_id,
+            observed_vulkan=args.observed_vulkan,
         )
     elif args.command == "admitted":
         return _admitted_command(

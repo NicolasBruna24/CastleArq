@@ -16,13 +16,18 @@ from castlearq.runtime_artifact_observer import (
     RuntimeArtifactObserver,
     RuntimeObservationError,
 )
+from castlearq.offload_evidence import OffloadPlacement, SUPPORTED_RUNTIME_VERSION_LLAMA_090
+from castlearq.runtime_devices import RuntimeDevice
 
 LOAD_LINE = "llama_model_loader: loaded meta data with 29 key-value pairs"
 REJECT_LINE = "error loading model: unknown model architecture"
 
 
 def _observe(run_process, **overrides):
-    observer = RuntimeArtifactObserver(run_process)
+    pci_identity_reader = overrides.pop("pci_identity_reader", None)
+    observer = RuntimeArtifactObserver(
+        run_process, pci_identity_reader=pci_identity_reader
+    )
     params = {
         "executable_path": "/usr/local/bin/llama",
         "runtime_identity": "/usr/local/bin/llama",
@@ -85,6 +90,8 @@ class ClassificationTests(unittest.TestCase):
         item = _observe(run)
         self.assertIs(item.observation, ArtifactObservation.POSITIVE)
         self.assertIs(item.supports_artifact, True)
+        self.assertIsNone(item.backend_initialized)
+        self.assertIsNone(item.selected_device)
 
     def test_zero_exit_without_signal_is_unknown(self):
         run, _ = _completed(returncode=0, stdout=b"nothing useful", stderr=b"")
@@ -165,6 +172,40 @@ class FieldAndProvenanceTests(unittest.TestCase):
         self.assertIn("RuntimeArtifactObserver", item.provenance)
         self.assertIn("-n 0", item.provenance)
         self.assertIn("--device Vulkan0", item.provenance)
+
+    def test_observer_separates_load_vulkan_device_identity_and_offload(self):
+        stderr = (
+            "llama_prepare_model_devices: using device Vulkan0 "
+            "(Intel(R) Graphics (BMG G31)) (0000:03:00.0) - 26055 MiB free\n"
+            "load_tensors: offloaded 23/23 layers to GPU"
+        )
+        run, _ = _completed(returncode=0, stderr=stderr.encode())
+        expected = RuntimeDevice("Vulkan0", "Vulkan", "Intel(R) Graphics (BMG G31)")
+        item = _observe(
+            run,
+            runtime_version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            expected_device=expected,
+            pci_identity_reader=lambda bdf: ("0x8086", "0xe223"),
+        )
+        self.assertIs(item.observation, ArtifactObservation.POSITIVE)
+        self.assertIs(item.backend_initialized, True)
+        self.assertIs(item.requested_device, expected)
+        self.assertEqual(item.selected_device.identifier, "Vulkan0")
+        self.assertTrue(item.selected_device.physical_identity.verified)
+        self.assertEqual(item.selected_device.physical_identity.device_id, "0xe223")
+        self.assertIs(item.offload_evidence.placement, OffloadPlacement.COMPLETE)
+
+    def test_wrong_runtime_device_is_not_reported_as_initialized_target(self):
+        stderr = (
+            "using device Vulkan1 (Other GPU) (0000:04:00.0)\n"
+            "llama_model_loader: loaded metadata"
+        )
+        run, _ = _completed(returncode=0, stderr=stderr.encode())
+        expected = RuntimeDevice("Vulkan0", "Vulkan", "Intel Graphics")
+        item = _observe(run, expected_device=expected, pci_identity_reader=lambda _: None)
+        self.assertIs(item.observation, ArtifactObservation.POSITIVE)
+        self.assertIs(item.backend_initialized, False)
+        self.assertEqual(item.selected_device.identifier, "Vulkan1")
 
 
 if __name__ == "__main__":

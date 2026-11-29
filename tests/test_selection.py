@@ -22,6 +22,11 @@ from castlearq.runtimes import (
     PromptInputMode,
     RuntimeCapability,
 )
+from castlearq.runtime_devices import (
+    DeviceIdentityStatus,
+    PhysicalDeviceIdentity,
+    RuntimeDevice,
+)
 from castlearq.selection import (
     RuntimeBackendSelector,
     RuntimeSelectionError,
@@ -118,6 +123,34 @@ class RuntimeBackendSelectorTests(unittest.TestCase):
         )
         self.assertIsNotNone(result.target)
 
+    def test_explicit_cpu_overrides_compatibility_recommendation(self):
+        cap = capability(
+            backend_arguments=(("CPU", "none"), ("Vulkan", "Vulkan0"))
+        )
+        result = self.selector.select(
+            compatibility(backend="Vulkan"),
+            cap,
+            executable(),
+            requested_backend="CPU",
+        )
+        self.assertEqual(result.target.backend, "CPU")
+        self.assertEqual(result.target.requested_backend, "CPU")
+        self.assertEqual(result.target.requested_device_argument, "none")
+
+    def test_explicit_cpu_fails_when_runtime_does_not_support_cpu(self):
+        cap = capability(
+            supported_backends=("Vulkan",),
+            backend_arguments=(("Vulkan", "Vulkan0"),),
+        )
+        with self.assertRaises(RuntimeSelectionError) as raised:
+            self.selector.select(
+                compatibility(backend="Vulkan"),
+                cap,
+                executable(),
+                requested_backend="CPU",
+            )
+        self.assertEqual(raised.exception.code, SelectionErrorCode.BACKEND_UNSUPPORTED)
+
     def test_marginal_still_warns_about_the_target(self):
         # The marginal warning survives: it is advice about the target, not a
         # decision about permission.
@@ -162,6 +195,76 @@ class RuntimeBackendSelectorTests(unittest.TestCase):
                 capability(supported_backends=("CPU",)),
                 executable(),
             )
+
+    def _vulkan_capability(self, devices):
+        return capability(devices=tuple(devices))
+
+    def test_selects_one_enumerated_vulkan_device_and_preserves_reference(self):
+        device = RuntimeDevice("Vulkan0", "Vulkan", "Intel Graphics")
+        result = self.selector.select(
+            compatibility(), self._vulkan_capability([device]), executable()
+        )
+        self.assertIs(result.target.runtime_device, device)
+        self.assertEqual(result.target.requested_device_argument, "Vulkan0")
+
+    def test_selects_requested_device_from_multiple_without_order_guess(self):
+        devices = (
+            RuntimeDevice("Vulkan0", "Vulkan", "llvmpipe"),
+            RuntimeDevice("Vulkan1", "Vulkan", "Intel Graphics"),
+        )
+        with self.assertRaises(RuntimeSelectionError) as ambiguous:
+            self.selector.select(compatibility(), self._vulkan_capability(devices), executable())
+        self.assertIs(ambiguous.exception.code, SelectionErrorCode.DEVICE_SELECTION_REQUIRED)
+        selected = self.selector.select(
+            compatibility(), self._vulkan_capability(devices), executable(),
+            requested_device_id="Vulkan1",
+        )
+        self.assertEqual(selected.target.requested_device_argument, "Vulkan1")
+        self.assertIs(selected.target.runtime_device, devices[1])
+
+    def test_missing_requested_device_is_rejected(self):
+        capability_with_device = self._vulkan_capability(
+            [RuntimeDevice("Vulkan0", "Vulkan", "Intel Graphics")]
+        )
+        with self.assertRaises(RuntimeSelectionError) as raised:
+            self.selector.select(
+                compatibility(), capability_with_device, executable(),
+                requested_device_id="Vulkan2",
+            )
+        self.assertIs(raised.exception.code, SelectionErrorCode.DEVICE_NOT_FOUND)
+
+    def test_requested_physical_identity_remains_an_unverified_requirement(self):
+        device = RuntimeDevice("Vulkan0", "Vulkan", "Intel Graphics")
+        expected = PhysicalDeviceIdentity(vendor_id="0x8086", device_id="0xe223")
+        selected = self.selector.select(
+            compatibility(), self._vulkan_capability([device]), executable(),
+            requested_physical_identity=expected,
+        )
+        self.assertIs(selected.target.runtime_device, device)
+        self.assertIs(selected.target.required_physical_identity, expected)
+        self.assertIsNone(selected.target.runtime_device.physical_identity)
+
+    def test_requested_physical_identity_requires_verified_exact_match(self):
+        device = RuntimeDevice(
+            "Vulkan0", "Vulkan", "Intel Graphics",
+            PhysicalDeviceIdentity(
+                pci_bdf="0000:03:00.0", vendor_id="0x8086", device_id="0xe223",
+                status=DeviceIdentityStatus.VERIFIED, source="linux-sysfs",
+            ),
+        )
+        expected = PhysicalDeviceIdentity(vendor_id="0x8086", device_id="0xe223")
+        selected = self.selector.select(
+            compatibility(), self._vulkan_capability([device]), executable(),
+            requested_physical_identity=expected,
+        )
+        self.assertIs(selected.target.runtime_device, device)
+        wrong = PhysicalDeviceIdentity(vendor_id="0x8086", device_id="0x1234")
+        with self.assertRaises(RuntimeSelectionError) as raised:
+            self.selector.select(
+                compatibility(), self._vulkan_capability([device]), executable(),
+                requested_physical_identity=wrong,
+            )
+        self.assertIs(raised.exception.code, SelectionErrorCode.DEVICE_IDENTITY_MISMATCH)
 
     def test_explicit_cpu_fallback_is_reported(self):
         result = self.selector.select(

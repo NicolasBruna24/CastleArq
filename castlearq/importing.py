@@ -412,6 +412,11 @@ class LocalArtifactImporter:
             repository=None,
             filename=filename,
             format="GGUF",
+            # The backend is declared explicitly here, not derived generically
+            # from format: this respects the B9.41 decision that format does
+            # not imply backend. The importer read the GGUF architecture
+            # evidence, so declaring "gguf" is an explicit, justified choice.
+            backend="gguf",
             quantization="Unknown",
             download_url=None,
             size_bytes=size_bytes,

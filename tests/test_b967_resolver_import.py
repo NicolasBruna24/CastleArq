@@ -70,6 +70,7 @@ class CatalogRegressionTests(_ResolverCase):
             "repository": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
             "filename": "model.Q4_K_M.gguf",
             "format": "GGUF",
+            "backend": "gguf",
             "quantization": "Q4_K_M",
         }
         values.update(kwargs)
@@ -289,7 +290,7 @@ class SecurityTests(_ResolverCase):
         artifact = ArtifactSpec(
             model_id=catalog.model_id, source="huggingface",
             repository="owner/repo", filename="catalog.gguf",
-            format="GGUF", quantization="Q4_K_M",
+            format="GGUF", backend="gguf", quantization="Q4_K_M",
         )
         manifest = self.store.save_manifest(artifact)
         (manifest.parent / artifact.filename).write_bytes(b"model")
@@ -361,7 +362,7 @@ class IdentitySeparationTests(_ResolverCase):
         catalog_artifact = ArtifactSpec(
             model_id=catalog.model_id, source="huggingface",
             repository="owner/repo", filename="catalog.gguf",
-            format="GGUF", quantization="Q4_K_M",
+            format="GGUF", backend="gguf", quantization="Q4_K_M",
         )
         manifest = self.store.save_manifest(catalog_artifact)
         (manifest.parent / catalog_artifact.filename).write_bytes(b"model")

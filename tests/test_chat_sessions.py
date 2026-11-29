@@ -23,6 +23,7 @@ no runtime is executed and no model is needed.
 from __future__ import annotations
 import http.client
 import json
+from socketserver import ThreadingMixIn
 import threading
 import time
 import unittest
@@ -32,6 +33,8 @@ from unittest import mock
 from castlearq import api as api_module
 from castlearq.api import MAX_CHAT_SESSIONS, MAX_REQUEST_BODY_BYTES, _ChatSessionRegistry, build_server, parse_chat_session_request, parse_chat_turn_request, parse_session_id
 from castlearq.chat import ChatProcessError, ChatSessionClosedError, ChatSessionError, ChatTurn
+from castlearq.compatibility_domain import CheckStatus
+from tests.evaluation_fixtures import evaluated_result
 import socket
 
 
@@ -170,7 +173,7 @@ class TurnSession:
 
 
 def _admitting_evaluation(model_id, **kwargs):
-    """A minimal evaluation result that ADMITS, for the chat lifecycle tests.
+    """A complete evaluation result that admits chat lifecycle test requests.
 
     B9.52 made ``POST /v1/chat/sessions`` an execution surface: it now crosses
     the same admission gate as ``/v1/run``. These tests use invented model ids
@@ -184,29 +187,14 @@ def _admitting_evaluation(model_id, **kwargs):
     lifecycle. Tests about the gate itself live in
     ``tests/test_api_serve_contract.py``.
     """
-    return SimpleNamespace(
-        model_id=model_id,
-        artifact=None,
-        runtime="fake",
-        capability=None,
-        evaluation=SimpleNamespace(result=SimpleNamespace(status="compatible")),
-        integration=None,
-        status="evaluated",
-        blocking_outcome=None,
-    )
+    return evaluated_result(model_id)
 
 
 def _denying_evaluation(model_id, **kwargs):
     """An evaluation that completes and is REFUSED (never raises)."""
-    return SimpleNamespace(
-        model_id=model_id,
-        artifact=None,
-        runtime="fake",
-        capability=None,
-        evaluation=SimpleNamespace(result=SimpleNamespace(status="incompatible")),
-        integration=None,
-        status="evaluated",
-        blocking_outcome=None,
+    return evaluated_result(
+        model_id,
+        check_overrides={"artifact format support": CheckStatus.FAILED},
     )
 
 
@@ -221,12 +209,35 @@ class AdmissionDefault(unittest.TestCase):
 
     def setUp(self):
         if self.admit:
-            patcher = mock.patch(
-                "castlearq.api.evaluate_model_compatibility",
-                side_effect=_admitting_evaluation,
+            from castlearq.evaluation_admission import apply_policy_to_admission
+
+            evaluation = _admitting_evaluation("m")
+            admission = apply_policy_to_admission(evaluation).admission
+            resolver_patcher = mock.patch("castlearq.api.ModelArtifactResolver")
+            resolver = resolver_patcher.start()
+            self.addCleanup(resolver_patcher.stop)
+            patches = (
+                mock.patch("castlearq.api.compose_execute_model_dependencies"),
+                mock.patch(
+                    "castlearq.api.prepare_execute_evaluation",
+                    return_value=SimpleNamespace(
+                        evaluation=evaluation, admission=admission
+                    ),
+                ),
             )
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            for patcher in patches:
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            resolver.return_value.resolve.side_effect = lambda model_id, **kwargs: SimpleNamespace(
+                model=SimpleNamespace(model_id=model_id),
+                artifact=SimpleNamespace(
+                    model_id=model_id, format="GGUF", backend=None,
+                    filename=kwargs.get("filename") or f"{model_id}.gguf",
+                    quantization=kwargs.get("quantization"),
+                ),
+                imported=False,
+                path=None,
+            )
 
 
 class ServerHarness:
@@ -310,6 +321,81 @@ class PostTests(AdmissionDefault):
         self.assertEqual(sorted(payload), ["model_id", "session_id", "status"])
         uuid.UUID(payload["session_id"], version=4)
         self.assertNotIn("argv", raw.decode().lower())
+
+
+class ChatGGUFAdmissionPreparationTests(AdmissionDefault):
+    def _resolved(self):
+        return SimpleNamespace(
+            model=SimpleNamespace(model_id="tiny"),
+            artifact=SimpleNamespace(
+                model_id="tiny", format="GGUF", backend=None,
+                filename="tiny.gguf", quantization=None,
+            ),
+            imported=True,
+            path=None,
+        )
+
+    def test_cpu_selection_package_is_passed_unchanged_to_session_open(self):
+        from castlearq.evaluation_admission import apply_policy_to_admission
+
+        evaluation = _admitting_evaluation("tiny")
+        prepared = SimpleNamespace(
+            evaluation=evaluation,
+            admission=apply_policy_to_admission(evaluation).admission,
+        )
+        resolved = self._resolved()
+        dependencies = object()
+        with ServerHarness() as harness, \
+                mock.patch("castlearq.api.ModelArtifactResolver") as resolver, \
+                mock.patch(
+                    "castlearq.api.compose_execute_model_dependencies",
+                    return_value=dependencies,
+                ), \
+                mock.patch(
+                    "castlearq.api.prepare_execute_evaluation",
+                    return_value=prepared,
+                ) as prepare, \
+                mock.patch(
+                    "castlearq.api.open_chat_session",
+                    return_value=_opened("tiny"),
+                ) as open_session:
+            resolver.return_value.resolve.return_value = resolved
+            status, _, _ = harness.post_json(
+                "/v1/chat/sessions", {"model_id": "tiny", "device": "CPU"}
+            )
+        self.assertEqual(status, 201)
+        prepare.assert_called_once()
+        kwargs = prepare.call_args.kwargs
+        self.assertEqual(kwargs["backend_preference"], "CPU")
+        self.assertIs(kwargs["resolved_model_artifact"], resolved)
+        self.assertIs(kwargs["dependencies"], dependencies)
+        self.assertIs(open_session.call_args.kwargs["prepared_evaluation"], prepared)
+        self.assertIsNone(open_session.call_args.kwargs["admission"])
+
+    def test_denied_preparation_never_opens_or_registers_session(self):
+        from castlearq.evaluation_admission import apply_policy_to_admission
+
+        evaluation = _denying_evaluation("tiny")
+        prepared = SimpleNamespace(
+            evaluation=evaluation,
+            admission=apply_policy_to_admission(evaluation).admission,
+        )
+        with ServerHarness() as harness, \
+                mock.patch("castlearq.api.ModelArtifactResolver") as resolver, \
+                mock.patch("castlearq.api.compose_execute_model_dependencies"), \
+                mock.patch(
+                    "castlearq.api.prepare_execute_evaluation",
+                    return_value=prepared,
+                ), \
+                mock.patch("castlearq.api.open_chat_session") as open_session:
+            resolver.return_value.resolve.return_value = self._resolved()
+            status, _, raw = harness.post_json(
+                "/v1/chat/sessions", {"model_id": "tiny", "device": "CPU"}
+            )
+            self.assertEqual(len(harness.server._chat_registry), 0)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(raw)["admission"]["verdict"], "blocked")
+        open_session.assert_not_called()
 
     def test_distinct_ids(self):
         with ServerHarness() as h, mock.patch(
@@ -1036,18 +1122,13 @@ class ChatTurnLifecycleTests(AdmissionDefault):
         self.assertIn("not found", loser[2].decode())
 
     def test_shutdown_closes_sessions_with_an_inflight_turn(self):
-        """Shutdown during a turn: one close, no deadlock, slot released.
+        """Close the active runtime before joining its request handler."""
+        class CloseGate(threading.Event):
+            def wait(self, timeout=None):
+                # The double may finish only when the test or close() releases it.
+                return super().wait()
 
-        ``TurnSession.close()`` shuts the runtime down mid-turn, so the
-        in-flight ``send()`` fails with the ``ChatProcessError`` the real
-        ``LlamaCppChatSession`` raises when it detects its dead process. The
-        handler maps that to 503 (runtime failure), never to the 409 used for
-        a busy/closed session -- the double no longer answers 409 by accident.
-        In the real race the runtime could also finish the turn just before
-        dying, which would legitimately produce 200 with a counted turn; that
-        branch is not asserted here.
-        """
-        gate = threading.Event()
+        gate = CloseGate()
         tracker = ConcurrencyTracker()
         session = TurnSession(gate=gate, tracker=tracker)
         registry = _ChatSessionRegistry()
@@ -1065,10 +1146,23 @@ class ChatTurnLifecycleTests(AdmissionDefault):
             self.assertTrue(tracker.entered.wait(timeout=10))
             self.assertEqual(session.state.value, "generating")  # turn in flight
             self.assertEqual(session.generations, 1)
-            # Shutdown must return promptly even with a turn in flight.
+            original_server_close = ThreadingMixIn.server_close
+            closed_before_join = []
+
+            def join_handlers(server):
+                closed_before_join.append(session.closed and gate.is_set())
+                # Release on regression too, so the test fails without hanging.
+                gate.set()
+                original_server_close(server)
+
             harness.server.shutdown()
-            harness.server.server_close()
+            with mock.patch.object(ThreadingMixIn, "server_close", join_handlers):
+                harness.server.server_close()
+            harness.thread.join(timeout=10)
             worker.join(timeout=10)
+            self.assertEqual(closed_before_join, [True])
+            self.assertFalse(harness.thread.is_alive())
+            self.assertEqual(harness.server.fileno(), -1)
             self.assertFalse(worker.is_alive(), "shutdown must not deadlock")
             self.assertEqual(session.close_count, 1)   # closed exactly once
             self.assertEqual(len(registry), 0)         # registry drained
@@ -1080,6 +1174,7 @@ class ChatTurnLifecycleTests(AdmissionDefault):
             self.assertEqual(session.turns, [])        # turn_count untouched
             self.assertIn(session.state.value, ("closed", "failed"))
         finally:
+            gate.set()
             harness.stop()
 
 
@@ -1419,10 +1514,15 @@ class LifecycleHardeningTests(AdmissionDefault):
 class ServiceTests(unittest.TestCase):
     def test_open_ok(self):
         from castlearq import run_service as rs
+        from castlearq.execution import ExecutionTarget
         resolved = SimpleNamespace(
             model=SimpleNamespace(model_id="logical-id"), artifact=SimpleNamespace())
         prep = SimpleNamespace(
-            executable_artifact=SimpleNamespace(artifact=SimpleNamespace(backend="gguf")), target=SimpleNamespace(),
+            executable_artifact=SimpleNamespace(artifact=SimpleNamespace(backend="gguf")),
+            target=ExecutionTarget(
+                runtime="llama.cpp CLI", backend="CPU",
+                requested_backend="CPU", requested_device_argument="none",
+            ),
             # B9.88: ExecutionPreparation always carries this field; the stub
             # must mirror the real shape now that it is propagated.
             selection_warnings=(),
@@ -1437,7 +1537,105 @@ class ServiceTests(unittest.TestCase):
             opened = rs.open_chat_session("logical-id", dependencies=deps)
         self.assertEqual(opened.model_id, "logical-id")
         rc.return_value.resolve.assert_called_once_with(
-            "logical-id", quantization=None, filename=None)
+            "logical-id", quantization=None, filename=None, artifact_id=None, content_id=None)
+
+    def test_open_gguf_requests_cpu_and_launches_selected_cpu_target(self):
+        from castlearq import run_service as rs
+
+        resolved = SimpleNamespace(
+            model=SimpleNamespace(model_id="logical-id"),
+            artifact=SimpleNamespace(backend="gguf"),
+        )
+        executable_artifact = SimpleNamespace(artifact=SimpleNamespace(backend="gguf"))
+        # Exercise the real selector so a compatibility recommendation for
+        # Vulkan cannot override the explicit CPU request.
+        from castlearq.compatibility import CompatibilityResult, CompatibilityStatus
+        from castlearq.execution import ExecutableArtifact, ExecutionTarget
+        from castlearq.models import ArtifactSpec
+        from castlearq.runtimes import PromptInputMode, RuntimeCapability
+        from castlearq.selection import RuntimeBackendSelector
+        selected_capability = RuntimeCapability(
+            name="llama.cpp CLI",
+            executable_path="/opt/llama",
+            version="test",
+            supported_formats=("GGUF",),
+            supported_backends=("CPU", "Vulkan"),
+            prompt_input_modes=(PromptInputMode.ARGUMENT,),
+            supports_one_shot=True,
+            available=True,
+            compatibility_names=("llama.cpp / llama.app",),
+            backend_arguments=(("CPU", "none"), ("Vulkan", "Vulkan0")),
+        )
+        selected_artifact = ExecutableArtifact(
+            ArtifactSpec(
+                model_id="logical-id", source="local", repository="local",
+                filename="model.gguf", format="GGUF",
+            ),
+            "/models/model.gguf",
+            False,
+            False,
+        )
+        selected = RuntimeBackendSelector().select(
+            CompatibilityResult(
+                model=SimpleNamespace(name="test"),
+                status=CompatibilityStatus.COMPATIBLE,
+                score=50,
+                reasons=(),
+                warnings=(),
+                estimated_memory_bytes=None,
+                memory_is_estimate=True,
+                recommended_quantization=None,
+                recommended_runtime="llama.cpp / llama.app",
+                recommended_backend="Vulkan",
+            ),
+            selected_capability,
+            selected_artifact,
+            requested_backend="CPU",
+        )
+        self.assertEqual(selected.target.backend, "CPU")
+        self.assertIsInstance(selected.target, ExecutionTarget)
+        prep = SimpleNamespace(
+            executable_artifact=executable_artifact,
+            target=selected.target,
+            selection_warnings=(),
+        )
+        session = FakeSession()
+        deps = rs.ChatDependencies(
+            model_store=mock.Mock(), models=(), capability=object(),
+            session_factory=lambda c, e, t: session,
+        )
+        with mock.patch.object(rs, "ModelArtifactResolver") as resolver, \
+                mock.patch.object(rs, "prepare", return_value=prep) as prepare:
+            resolver.return_value.resolve.return_value = resolved
+            opened = rs.open_chat_session("logical-id", dependencies=deps)
+
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.kwargs["requested_backend"], "CPU")
+        self.assertEqual(opened.session, session)
+
+    def test_open_gguf_rejects_non_cpu_selected_target(self):
+        from castlearq import run_service as rs
+
+        resolved = SimpleNamespace(
+            model=SimpleNamespace(model_id="logical-id"),
+            artifact=SimpleNamespace(backend="gguf"),
+        )
+        prep = SimpleNamespace(
+            executable_artifact=SimpleNamespace(artifact=SimpleNamespace(backend="gguf")),
+            target=SimpleNamespace(backend="Vulkan"),
+            selection_warnings=(),
+        )
+        launcher = mock.Mock(return_value=FakeSession())
+        deps = rs.ChatDependencies(
+            model_store=mock.Mock(), models=(), capability=object(),
+            session_factory=launcher,
+        )
+        with mock.patch.object(rs, "ModelArtifactResolver") as resolver, \
+                mock.patch.object(rs, "prepare", return_value=prep):
+            resolver.return_value.resolve.return_value = resolved
+            with self.assertRaisesRegex(RunPreparationFailedError, "CPU backend was requested"):
+                rs.open_chat_session("logical-id", dependencies=deps)
+        launcher.assert_not_called()
 
     def test_open_maps_404_422(self):
         from castlearq import run_service as rs
@@ -1462,6 +1660,7 @@ class ServiceTests(unittest.TestCase):
     def test_open_maps_launch(self):
         from castlearq import run_service as rs
         from castlearq.chat import ChatLaunchError
+        from castlearq.execution import ExecutionTarget
         mk = rs.ChatDependencies(
             model_store=mock.Mock(), models=(), capability=object(),
             session_factory=lambda *a: (_ for _ in ()).throw(
@@ -1470,7 +1669,14 @@ class ServiceTests(unittest.TestCase):
                 rs, "prepare"):
             rc.return_value.resolve.return_value = SimpleNamespace(
                 model=SimpleNamespace(model_id="m"), artifact=SimpleNamespace())
-            rs.prepare.return_value = SimpleNamespace(executable_artifact=SimpleNamespace(artifact=SimpleNamespace(backend="gguf")), target=SimpleNamespace(), selection_warnings=())
+            rs.prepare.return_value = SimpleNamespace(
+                executable_artifact=SimpleNamespace(artifact=SimpleNamespace(backend="gguf")),
+                target=ExecutionTarget(
+                    runtime="llama.cpp CLI", backend="CPU",
+                    requested_backend="CPU", requested_device_argument="none",
+                ),
+                selection_warnings=(),
+            )
             with self.assertRaises(ChatLaunchFailedError):
                 rs.open_chat_session("x", dependencies=mk)
 
@@ -1601,10 +1807,14 @@ class ChatSessionOpenedWarningsTests(unittest.TestCase):
 
     def test_open_propagates_preparation_selection_warnings(self):
         from castlearq import run_service as rs
+        from castlearq.execution import ExecutionTarget
 
         prep = SimpleNamespace(
             executable_artifact=SimpleNamespace(artifact=SimpleNamespace(backend="gguf")),
-            target=SimpleNamespace(),
+            target=ExecutionTarget(
+                runtime="llama.cpp CLI", backend="CPU",
+                requested_backend="CPU", requested_device_argument="none",
+            ),
             selection_warnings=("sel-a", "sel-b"),
         )
         resolved = SimpleNamespace(
@@ -1628,3 +1838,154 @@ class ChatSessionOpenedWarningsTests(unittest.TestCase):
         # Session and model identity are unchanged by the additive field.
         self.assertEqual(opened.model_id, "logical-id")
         self.assertIsNotNone(opened.session)
+
+
+class ChatGGUFAvailabilityHttpTests(unittest.TestCase):
+    """HTTP integration tests for GGUF runtime availability classification.
+
+    These tests exercise the real POST /v1/chat/sessions GGUF flow:
+    ModelArtifactResolver -> prepare_execute_evaluation (real) ->
+    evaluate_model_compatibility (real) -> admission gate (real) ->
+    HTTP handler classification. Only external dependencies (runtime
+    detection) are mocked; no prepare_execute_evaluation replacement is
+    used, so the exception produced by require_evaluation_admission flows
+    through the real code path.
+
+    GateHarness is deliberately NOT used because it replaces
+    prepare_execute_evaluation and would bypass the flow under test.
+    """
+
+    def test_not_found_returns_403_runtime_not_found(self):
+        from castlearq.runtimes import (
+            RuntimeCapability,
+            RuntimeAvailability,
+        )
+
+        capability = RuntimeCapability(
+            name="llama.cpp CLI",
+            executable_path=None,
+            version=None,
+            supported_formats=(),
+            supported_backends=(),
+            prompt_input_modes=(),
+            supports_one_shot=False,
+            available=False,
+            availability=RuntimeAvailability.NOT_FOUND,
+            reason="llama executable was not found",
+        )
+
+        with ServerHarness() as h, \
+                mock.patch(
+                    "castlearq.evaluate_compatibility.detect_llama_capability",
+                    return_value=capability,
+                ), \
+                mock.patch("castlearq.api.ModelArtifactResolver") as resolver, \
+                mock.patch("castlearq.api.open_chat_session") as open_session:
+            resolver.return_value.resolve.return_value = SimpleNamespace(
+                model=SimpleNamespace(model_id="m"),
+                artifact=SimpleNamespace(
+                    model_id="m", format="GGUF", backend=None,
+                    filename="m.gguf", quantization=None,
+                ),
+                imported=False,
+                path=None,
+            )
+            status, _, raw = h.post_json(
+                "/v1/chat/sessions", {"model_id": "m"}
+            )
+        self.assertEqual(status, 403)
+        payload = json.loads(raw.decode())
+        self.assertEqual(payload["error_code"], "RUNTIME_NOT_FOUND")
+        self.assertEqual(
+            payload["error"], "execution refused by compatibility admission"
+        )
+        open_session.assert_not_called()
+
+    def test_found_unusable_returns_403_runtime_unusable(self):
+        from castlearq.runtimes import (
+            RuntimeCapability,
+            RuntimeAvailability,
+        )
+
+        capability = RuntimeCapability(
+            name="llama.cpp CLI",
+            executable_path="/usr/bin/llama",
+            version=None,
+            supported_formats=(),
+            supported_backends=(),
+            prompt_input_modes=(),
+            supports_one_shot=False,
+            available=False,
+            availability=RuntimeAvailability.FOUND_UNUSABLE,
+            reason="llama is not executable",
+        )
+
+        with ServerHarness() as h, \
+                mock.patch(
+                    "castlearq.evaluate_compatibility.detect_llama_capability",
+                    return_value=capability,
+                ), \
+                mock.patch("castlearq.api.ModelArtifactResolver") as resolver, \
+                mock.patch("castlearq.api.open_chat_session") as open_session:
+            resolver.return_value.resolve.return_value = SimpleNamespace(
+                model=SimpleNamespace(model_id="m"),
+                artifact=SimpleNamespace(
+                    model_id="m", format="GGUF", backend=None,
+                    filename="m.gguf", quantization=None,
+                ),
+                imported=False,
+                path=None,
+            )
+            status, _, raw = h.post_json(
+                "/v1/chat/sessions", {"model_id": "m"}
+            )
+        self.assertEqual(status, 403)
+        payload = json.loads(raw.decode())
+        self.assertEqual(payload["error_code"], "RUNTIME_UNUSABLE")
+        self.assertEqual(
+            payload["error"], "execution refused by compatibility admission"
+        )
+        open_session.assert_not_called()
+
+    def test_unknown_availability_returns_422_preparation_failed(self):
+        from castlearq.runtimes import (
+            RuntimeCapability,
+            RuntimeAvailability,
+        )
+
+        capability = RuntimeCapability(
+            name="llama.cpp CLI",
+            executable_path="/usr/bin/llama",
+            version=None,
+            supported_formats=(),
+            supported_backends=(),
+            prompt_input_modes=(),
+            supports_one_shot=False,
+            available=False,
+            availability=RuntimeAvailability.UNKNOWN,
+            reason="unknown probe result",
+        )
+
+        with ServerHarness() as h, \
+                mock.patch(
+                    "castlearq.evaluate_compatibility.detect_llama_capability",
+                    return_value=capability,
+                ), \
+                mock.patch("castlearq.api.ModelArtifactResolver") as resolver, \
+                mock.patch("castlearq.api.open_chat_session") as open_session:
+            resolver.return_value.resolve.return_value = SimpleNamespace(
+                model=SimpleNamespace(model_id="m"),
+                artifact=SimpleNamespace(
+                    model_id="m", format="GGUF", backend=None,
+                    filename="m.gguf", quantization=None,
+                ),
+                imported=False,
+                path=None,
+            )
+            status, _, raw = h.post_json(
+                "/v1/chat/sessions", {"model_id": "m"}
+            )
+        self.assertEqual(status, 422)
+        payload = json.loads(raw.decode())
+        self.assertEqual(payload["error_code"], "EXECUTION_PREPARATION_FAILED")
+        open_session.assert_not_called()

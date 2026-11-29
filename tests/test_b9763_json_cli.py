@@ -46,19 +46,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from castlearq import main as cli
 from castlearq.compatibility_domain import (
     CheckStatus,
     CompatibilityCheck,
-    CompatibilityResult,
     CompatibilityStatus,
     EvidenceItem,
     EvidenceKind,
 )
 from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult
+from castlearq.evaluation_policy import EvaluationOrigin
 from castlearq.gguf_reader import GGUFReadError
 from castlearq.model_store import ModelStore
 from castlearq.models import ArtifactSpec
@@ -156,6 +155,7 @@ def build_fixture(
         repository=None,
         filename=filename if filename is not None else f"{label}.gguf",
         format=artifact_format,
+        backend="gguf" if artifact_format.lower() == "gguf" else None,
         quantization=quantization,
         size_bytes=size_bytes,
         sha256=sha256,
@@ -183,12 +183,26 @@ def evaluation_result(
     *,
     model_id="m1",
     conditions=(),
+    origin=EvaluationOrigin.CATALOG,
 ):
-    """Build a real evaluated ``EvaluateModelCompatibilityResult``."""
-    strict = CompatibilityResult(
-        status=status,
-        checks=tuple(checks),
-        conditions=tuple(conditions),
+    """Build a complete strict result for the real policy/admission path."""
+    from tests.evaluation_fixtures import strict_evaluation
+
+    overrides = {
+        check.name: check.status
+        for check in checks
+        if check.name in {
+            "artifact-model identity",
+            "artifact format support",
+            "model architecture support",
+            "runtime artifact support",
+            "runtime backend support",
+        }
+    }
+    strict = strict_evaluation(
+        check_overrides=overrides,
+        conditions=conditions,
+        status_override=status,
     )
     return EvaluateModelCompatibilityResult(
         model_id=model_id,
@@ -204,10 +218,11 @@ def evaluation_result(
         ),
         runtime="llama.cpp CLI",
         capability=None,
-        evaluation=SimpleNamespace(result=strict),
+        evaluation=strict,
         integration=None,
         status="evaluated",
         blocking_outcome=None,
+        origin=origin,
     )
 
 
@@ -360,7 +375,7 @@ class ListJsonTests(unittest.TestCase):
         self.assertEqual(artifacts["b9763-alpha"]["format"], "gguf")
         self.assertEqual(artifacts["b9763-openvino"]["format"], "OpenVINO IR")
         self.assertEqual(artifacts["b9763-alpha"]["filename"], "b9763-alpha-Q8_0.gguf")
-        self.assertIsNone(artifacts["b9763-alpha"]["backend"])
+        self.assertEqual(artifacts["b9763-alpha"]["backend"], "gguf")
         self.assertEqual(
             artifacts["b9763-alpha"]["quantization"],
             {"value": None, "status": "unknown", "reason": "not_observed"},
@@ -653,13 +668,16 @@ class CompatibilityJsonTests(unittest.TestCase):
             self, document, command="compatibility", exit_code=json_run[0]
         )
         payload = document["payload"]
-        self.assertEqual(set(payload), {"evaluation", "admission"})
+        self.assertEqual(set(payload), {"evaluation", "admission", "policy"})
         evaluation = payload["evaluation"]
         self.assertEqual(evaluation["status"], "evaluated")
         self.assertEqual(evaluation["verdict"], "compatible")
         self.assertEqual(evaluation["model_id"], "m1")
         self.assertEqual(evaluation["runtime"], "llama.cpp CLI")
-        check = evaluation["checks"][0]
+        check = next(
+            item for item in evaluation["checks"]
+            if item["name"] == "artifact format support"
+        )
         self.assertEqual(check["status"], "passed")
         self.assertEqual(check["evidence"][0]["kind"], "observed")
         self.assertEqual(
@@ -671,13 +689,13 @@ class CompatibilityJsonTests(unittest.TestCase):
         artifact = evaluation["artifact"]
         self.assertEqual(artifact["sha256"], DIGEST)
         self.assertIsNone(artifact["content_id"])
-        # No human report line and no policy vocabulary in JSON stdout.
+        # No human report line; policy diagnostics are structured separately.
         self.assertNotIn("Compatibility evaluation", json_run[1])
         for token in FORBIDDEN_TOKENS:
             self.assertNotIn(token, json_run[1])
-        self.assertNotIn("evaluation_policy", json_run[1])
+        self.assertEqual(payload["policy"]["policy_id"], "strict-v2-import-aware")
 
-    def test_insufficient_evidence_with_permitting_admission_exits_zero(self):
+    def test_unknown_runtime_checks_escalate_under_effective_policy(self):
         result = evaluation_result(
             CompatibilityStatus.INSUFFICIENT_EVIDENCE,
             [
@@ -687,23 +705,43 @@ class CompatibilityJsonTests(unittest.TestCase):
         )
         human = self._run(result=result)
         json_run = self._run(result=result, json_mode=True)
-        self.assertEqual(human[0], 0)
+        self.assertEqual(human[0], 1)
         self.assertEqual(json_run[0], human[0])
         document = one_json_document(json_run[1])
-        assert_envelope(self, document, command="compatibility", exit_code=0)
+        assert_envelope(self, document, command="compatibility", exit_code=1)
         evaluation = document["payload"]["evaluation"]
         admission = document["payload"]["admission"]
-        # Both truths are observable at the same time; UNKNOWN is not an
-        # error and does not become exit 1 while admission permits.
+        # The factual checks remain UNKNOWN and the effective policy escalates.
         self.assertEqual(evaluation["verdict"], "insufficient_evidence")
+        check_statuses = {check["name"]: check["status"] for check in evaluation["checks"]}
+        self.assertEqual(check_statuses["runtime artifact support"], "unknown")
+        self.assertEqual(check_statuses["runtime backend support"], "unknown")
         self.assertEqual(
-            [check["status"] for check in evaluation["checks"]],
-            ["unknown", "unknown"],
-        )
-        self.assertEqual(
-            admission, {"status": "evaluated", "verdict": "compatible"}
+            admission, {"status": "evaluated", "verdict": "insufficient_evidence"}
         )
         self.assertIsNone(document["error"])
+
+    def test_import_identity_unknown_is_admitted_with_policy_reason(self):
+        result = evaluation_result(
+            CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+            [_check("artifact-model identity", CheckStatus.UNKNOWN)],
+            origin=EvaluationOrigin.LOCAL_IMPORT,
+        )
+        run = self._run(result=result, json_mode=True)
+        self.assertEqual(run[0], 0)
+        document = one_json_document(run[1])
+        admission = document["payload"]["admission"]
+        self.assertEqual(admission, {"status": "evaluated", "verdict": "compatible"})
+        self.assertEqual(
+            document["payload"]["evaluation"]["checks"][0]["status"],
+            "unknown",
+        )
+        policy = document["payload"]["policy"]
+        self.assertEqual(policy["policy_id"], "strict-v2-import-aware")
+        self.assertEqual(
+            policy["reasons"][0]["code"],
+            "IMPORTED_IDENTITY_UNKNOWN_TOLERATED",
+        )
 
     def test_insufficient_evidence_with_a_real_failure_is_denied(self):
         result = evaluation_result(
@@ -728,13 +766,14 @@ class CompatibilityJsonTests(unittest.TestCase):
         self.assertIsNone(document["error"])
         self.assertEqual(
             document["payload"]["admission"],
-            {"status": "evaluated", "verdict": "insufficient_evidence"},
+            {"status": "evaluated", "verdict": "blocked"},
         )
-        statuses = [
-            check["status"]
+        statuses = {
+            check["name"]: check["status"]
             for check in document["payload"]["evaluation"]["checks"]
-        ]
-        self.assertEqual(statuses, ["failed", "unknown"])
+        }
+        self.assertEqual(statuses["model architecture support"], "failed")
+        self.assertEqual(statuses["runtime artifact support"], "unknown")
 
     def test_incompatible_denial_is_payload_not_error(self):
         result = evaluation_result(
@@ -758,7 +797,7 @@ class CompatibilityJsonTests(unittest.TestCase):
         self.assertEqual(document["payload"]["evaluation"]["verdict"], "incompatible")
         self.assertEqual(
             document["payload"]["admission"],
-            {"status": "evaluated", "verdict": "incompatible"},
+            {"status": "evaluated", "verdict": "blocked"},
         )
 
     def test_evaluation_error_is_structured_not_a_verdict(self):
@@ -813,6 +852,7 @@ class CompatibilityJsonTests(unittest.TestCase):
             document["payload"]["admission"],
             {"status": "blocked", "verdict": None},
         )
+        self.assertIsNone(document["payload"]["policy"])
         self.assertIsNone(document["error"])
 
     def test_missing_model_id_keeps_exit_two(self):
@@ -844,7 +884,9 @@ class CompatibilityJsonTests(unittest.TestCase):
         )
         self.assertNotIn("Compatibility evaluation", json_run.stdout)
         if document["error"] is None:
-            self.assertEqual(set(document["payload"]), {"evaluation", "admission"})
+            self.assertEqual(
+                set(document["payload"]), {"evaluation", "admission", "policy"}
+            )
         else:
             self.assertEqual(document["error"]["kind"], "evaluation_error")
             self.assertEqual(document["payload"], {})

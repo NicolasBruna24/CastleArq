@@ -315,7 +315,7 @@ class ModelStoreTests(unittest.TestCase):
             legacy = os.path.join(home, ".local", "share", "localai-hub", "models")
             os.makedirs(legacy)
             missing_config = Path(directory) / "does-not-exist.toml"
-            with mock.patch(
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""}), mock.patch(
                 "castlearq.model_store.os.path.expanduser",
                 lambda p: p.replace("~", home) if p.startswith("~") else p,
             ):

@@ -88,7 +88,7 @@ Block 3.3 (lifecycle hardening, shutdown gate):
   closes the just-launched session immediately (503). No session or runtime
   can outlive the shutdown as an orphan, and once the gate is set no new
   session can ever be registered (create answers 503 "server is shutting
-  down"). ``close_all()`` never waits for in-flight turns.
+  down"). Shutdown signals chat sessions before joining in-flight handlers.
 
 Block 3.4 (contract & reliability hardening):
 
@@ -116,32 +116,66 @@ Safety rules enforced here:
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import ipaddress
 import json
 import logging
+import re
+import signal
 import threading
+import time
 import uuid
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .chat import ChatSessionClosedError, ChatSessionError
+from .chat import (
+    ChatContextLimitError, ChatSessionClosedError, ChatSessionConfigError, ChatSessionError,
+    ChatTokenLimitError, ChatTurn, ChatTurnInterrupted, ObservedLlamaServerChatSession,
+    OpenVINOChatTurnCancelled,
+    OpenVINOChatAuthorizationError, OpenVINOChatSession, observed_chat_messages,
+)
 from .evaluate_compatibility import evaluate_model_compatibility, to_admission
+from .evaluation_admission import apply_policy_to_admission
 from .application_wiring import compose_execute_model_dependencies
 from .admission import EvaluationAdmission
 from .execute_model import (
     ExecuteAdmissionDeniedError,
+    ExecuteModelDependencies,
     ExecutePreparationError,
+    ExecutionDestinationError,
+    ExecutionDestinationErrorCode,
     _check_admission,
+    _validate_prepared_evaluation,
     execute_model,
+    validate_execution_backend,
 )
-from .execution import ExecutionDiagnostics, ExecutionResult, RuntimeMetrics
+from .execution_flow import prepare_execute_evaluation
+from .execution import (
+    ExecutionDiagnostics,
+    ExecutionResult,
+    RuntimeMetrics, RuntimeMetricSource,
+    validate_max_tokens,
+)
+from .offload_evidence import GpuOffloadEvidence
+from .runtime_artifact_evidence import RuntimeArtifactEvidence
+from .runtime_devices import RuntimeDevice
 from .model_catalog import get_catalog
 from .model_identity import downloadable_locator
 from .model_store import ModelStore, StoredArtifact
 from .version import get_version
 from .models import ModelSpec
+from .runtimes import RuntimeAvailability
+from .gguf_reader import has_chat_template
+from .runtime_artifact_observer import (
+    OBSERVED_CHAT_DEFAULT_CONTEXT, OBSERVED_CHAT_MAX_TOKENS,
+    GGUFLoadTarget, LlamaServerLoadObserver, RuntimeContextLimitError, RuntimeContextMismatchError,
+    RuntimeContextProfileError, RuntimeContextVerificationError,
+    RuntimeObservationError, RuntimeResourceError, VerifiedGGUFLoad,
+)
 from .run_service import (
     ChatDependencies,
     ChatLaunchFailedError,
@@ -150,6 +184,26 @@ from .run_service import (
     RunPreparationFailedError,
     open_chat_session,
 )
+from .resolver import ModelArtifactResolutionError, ModelArtifactResolver, ResolvedModelArtifact
+from .openvino_resolution import (
+    resolve_openvino_artifact,
+    OpenVINOResolutionError,
+    OpenVINOArtifactIdentity,
+)
+from .openvino_compatibility import _detect_openvino_runtime, evaluate_openvino_compatibility
+from .openvino_admission import apply_openvino_policy_to_admission, decide_openvino
+from .openvino_preparation import prepare_openvino_execution, OpenVINOPreparationError
+from .openvino_inference import (
+    OpenVINOInferenceService,
+    OpenVINOInferenceError,
+    MissingDependencyError,
+    PipelineInitError,
+    GenerationError,
+    InvalidArtifactError,
+    AdmissionError,
+)
+from .openvino_admission_linkage import require_openvino_admission
+from .execution_preparation import AdmissionDeniedError, validate_admission_content_binding
 
 # Module-level logger for infrastructure paths that run outside a request
 # handler (registry bookkeeping, shutdown) and therefore cannot use the
@@ -194,6 +248,46 @@ MAX_REQUEST_BODY_BYTES = 1024 * 1024
 # bytes are discarded chunk by chunk).
 DRAIN_CAP_BYTES = 8 * 1024 * 1024
 _DRAIN_CHUNK_BYTES = 64 * 1024
+
+# Stable, machine-readable error codes for CastleArq Core HTTP responses.
+# These are additive to the human-readable ``error`` message: callers can
+# rely on ``error_code`` for programmatic handling while ``error`` may evolve
+# freely. Codes are stable across versions.
+ERROR_CODE_REQUEST_INVALID = "REQUEST_INVALID"
+ERROR_CODE_MODEL_NOT_FOUND = "MODEL_NOT_FOUND"
+ERROR_CODE_ROUTE_NOT_FOUND = "ROUTE_NOT_FOUND"
+ERROR_CODE_CHAT_SESSION_NOT_FOUND = "CHAT_SESSION_NOT_FOUND"
+ERROR_CODE_LOCK_BUSY = "LOCK_BUSY"
+ERROR_CODE_RUNTIME_NOT_FOUND = "RUNTIME_NOT_FOUND"
+ERROR_CODE_RUNTIME_UNUSABLE = "RUNTIME_UNUSABLE"
+ERROR_CODE_MODEL_INCOMPATIBLE = "MODEL_INCOMPATIBLE"
+ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE = "ADMISSION_INSUFFICIENT_EVIDENCE"
+ERROR_CODE_ADMISSION_NOT_EVALUATED = "ADMISSION_NOT_EVALUATED"
+ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE = "EXECUTION_DESTINATION_UNAVAILABLE"
+ERROR_CODE_EXECUTION_PREPARATION_FAILED = "EXECUTION_PREPARATION_FAILED"
+ERROR_CODE_EVALUATION_ERROR = "EVALUATION_ERROR"
+ERROR_CODE_INTERNAL_ERROR = "INTERNAL_ERROR"
+ERROR_CODE_EXECUTION_FAILED = "EXECUTION_FAILED"
+
+
+#: Keys that callers must never be able to overwrite through ``**extra``.
+_RESERVED_ERROR_KEYS = frozenset({"error", "error_code"})
+
+
+def _error_body(code: str, message: str, **extra: object) -> dict[str, object]:
+    """Build a JSON error body with a stable ``error_code``.
+
+    ``error_code`` identifies the cause of the error in a stable,
+    machine-readable way. ``error`` remains a human-readable message that
+    may evolve freely. Additional keyword arguments are folded into the
+    body verbatim (e.g. ``admission``). Reserved keys ``error`` and
+    ``error_code`` are never overwritten by extra fields.
+    """
+    body: dict[str, object] = {"error": message, "error_code": code}
+    for key, value in extra.items():
+        if key not in _RESERVED_ERROR_KEYS:
+            body[key] = value
+    return body
 
 
 def _drain_request_body(rfile, length: int) -> None:
@@ -302,9 +396,11 @@ class ArtifactDTO:
     filename: str | None
     quantization: str | None
     backend: str | None
+    format: str | None
     size_bytes: int | None
     state: str
     artifact_id: str | None
+    content_id: str | None
     message: str | None
 
     def to_dict(self) -> dict[str, object]:
@@ -313,15 +409,27 @@ class ArtifactDTO:
             "filename": self.filename,
             "quantization": self.quantization,
             "backend": self.backend,
+            "format": self.format,
             "size_bytes": self.size_bytes,
             "state": self.state,
             "artifact_id": self.artifact_id,
+            "content_id": self.content_id,
             "message": self.message,
         }
 
 
 _RUN_REQUEST_FIELDS = frozenset(
-    {"model_id", "prompt", "quantization", "filename", "timeout"}
+    {
+        "model_id",
+        "prompt",
+        "quantization",
+        "filename",
+        "timeout",
+        "max_tokens",
+        "backend",
+        "artifact_id",
+        "content_id",
+    }
 )
 
 
@@ -334,6 +442,10 @@ class RunRequestDTO:
     quantization: str | None = None
     filename: str | None = None
     timeout: float | None = None
+    max_tokens: int | None = None
+    backend: str | None = None
+    artifact_id: str | None = None
+    content_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +464,7 @@ class RunResponseDTO:
     warnings: tuple[str, ...]
     execution: dict[str, object] | None = None
     runtime_metrics: dict[str, object] | None = None
+    execution_evidence: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -361,6 +474,7 @@ class RunResponseDTO:
             "warnings": list(self.warnings),
             "execution": self.execution,
             "runtime_metrics": self.runtime_metrics,
+            "execution_evidence": self.execution_evidence,
         }
 
 
@@ -401,23 +515,64 @@ def parse_run_request(payload: object) -> RunRequestDTO:
         ):
             raise ValueError("timeout must be a positive number")
         timeout = float(timeout)
+    try:
+        backend = validate_execution_backend(payload.get("backend"))
+    except ValueError as error:
+        raise ValueError(str(error)) from error
+    artifact_id = payload.get("artifact_id")
+    if artifact_id is not None and (
+        not isinstance(artifact_id, str) or not artifact_id.strip()
+    ):
+        raise ValueError("artifact_id must be a non-empty string")
+    content_id = payload.get("content_id")
+    if content_id is not None and (
+        not isinstance(content_id, str) or not content_id.strip()
+    ):
+        raise ValueError("content_id must be a non-empty string")
+    try:
+        if "max_tokens" in payload and payload["max_tokens"] is None:
+            raise ValueError("max_tokens must be a positive integer")
+        max_tokens = (
+            validate_max_tokens(payload["max_tokens"])
+            if "max_tokens" in payload
+            else None
+        )
+    except ValueError as error:
+        raise ValueError(str(error)) from error
     return RunRequestDTO(
         model_id=model_id,
         prompt=prompt,
         quantization=quantization,
         filename=filename,
         timeout=timeout,
+        max_tokens=max_tokens,
+        backend=backend,
+        artifact_id=artifact_id,
+        content_id=content_id,
     )
 
 
 @dataclass(frozen=True)
 class ChatSessionRequestDTO:
-    """Validated ``POST /v1/chat/sessions`` payload (logical selectors only)."""
+    """Validated ``POST /v1/chat/sessions`` payload (logical selectors only).
+
+    ``artifact_id`` and ``content_id`` are optional selectors that let the
+    caller pick one concrete executable artifact when several share the same
+    ``model_id``. They are optional so existing clients that do not send them
+    keep working with the previous resolution behavior.
+    """
 
     model_id: str
     quantization: str | None = None
     filename: str | None = None
     device: str = "CPU"
+    artifact_id: str | None = None
+    content_id: str | None = None
+    mode: str | None = None
+    initial_turns: tuple[ChatTurn, ...] | None = None
+    device_fingerprint: str | None = None
+
+    context_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -428,31 +583,53 @@ class ChatSessionResponseDTO:
     model_id: str
     status: str
     turn_count: int = 0
+    mode: str | None = None
+    device: str | None = None
+    generation_limits: dict[str, int | str] | None = None
+    restored_turn_count: int | None = None
+    device_fingerprint: str | None = None
+
+    execution_evidence: dict[str, object] | None = None
+    context_size: int | None = None
+    openvino_identity: OpenVINOArtifactIdentity | None = None
+    openvino_cancel_supported: bool = False
 
     def to_create_json(self) -> dict:
         return {
             "session_id": self.session_id,
             "model_id": self.model_id,
             "status": self.status,
+            **({"mode": self.mode, "cancel_supported": (
+                self.mode == _OBSERVED_CHAT_MODE or self.openvino_cancel_supported
+            )} if self.mode else {}),
+            **({"device": self.device} if self.device is not None else {}),
+            **({"runtime_metrics_supported": self.device == "CPU"} if self.mode == _OPENVINO_CHAT_MODE else {}),
+            **({"generation_limits": self.generation_limits} if self.generation_limits is not None else {}),
+            **({"restored_turn_count": self.restored_turn_count} if self.restored_turn_count is not None else {}),
+            **({"device_fingerprint": self.device_fingerprint} if self.device_fingerprint is not None else {}),
+            **({"execution_evidence": self.execution_evidence} if self.execution_evidence is not None else {}),
+            **({"context_size": self.context_size} if self.context_size is not None else {}),
+            **({
+                "backend": self.openvino_identity.backend,
+                "artifact_id": self.openvino_identity.artifact_id,
+                "content_id": self.openvino_identity.content_id,
+            } if self.openvino_identity is not None else {}),
         }
 
     def to_json(self) -> dict:
-        return {
-            "session_id": self.session_id,
-            "model_id": self.model_id,
-            "status": self.status,
-            "turn_count": self.turn_count,
-        }
+        return {**self.to_create_json(), "turn_count": self.turn_count}
 
 
 @dataclass(frozen=True)
 class ChatTurnRequestDTO:
     """Validated ``POST /v1/chat/sessions/{id}/turns`` payload.
 
-    Deliberately minimal for this block: a single prompt, nothing else.
+    Sessions that support cancellation may include an operation identity.
     """
 
     prompt: str
+    operation_id: str | None = None
+    max_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -471,7 +648,44 @@ class ChatTurnResponseDTO:
         }
 
 
-_CHAT_SESSION_ALLOWED_FIELDS = frozenset({"model_id", "quantization", "filename", "device"})
+_OBSERVED_CHAT_MODE = "observed_gguf"
+_OPENVINO_CHAT_MODE = "openvino"
+
+_CHAT_SESSION_ALLOWED_FIELDS = frozenset(
+    {"model_id", "quantization", "filename", "device", "artifact_id", "content_id", "mode",
+     "initial_history", "device_fingerprint", "context_size"}
+)
+
+
+class _InitialHistoryError(ValueError):
+    """A restoration payload cannot seed complete, ordered turns."""
+
+
+def _parse_initial_history(raw: object, *, openvino: bool = False) -> tuple[ChatTurn, ...]:
+    max_messages = 2 * (
+        OpenVINOChatSession.max_history_turns if openvino else ObservedLlamaServerChatSession.max_turns - 1
+    )
+    if not isinstance(raw, list) or len(raw) % 2 or len(raw) > max_messages:
+        raise _InitialHistoryError("initial_history must contain ordered, complete turns with room for a new turn")
+
+    messages = []
+    for index, message in enumerate(raw):
+        expected_role = "user" if index % 2 == 0 else "assistant"
+        if not isinstance(message, dict) or set(message) != {"role", "content"} or message["role"] != expected_role:
+            raise _InitialHistoryError("initial_history must alternate user and assistant messages")
+        content = message["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise _InitialHistoryError("initial_history content must be a non-empty string")
+        try:
+            size = len(content.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise _InitialHistoryError("initial_history content must be valid UTF-8") from None
+        if expected_role == "user" and size > ObservedLlamaServerChatSession.max_message_bytes:
+            raise _InitialHistoryError("initial_history message exceeds the byte limit")
+        messages.append(content)
+    if openvino and sum(map(len, messages)) >= OpenVINOChatSession.max_history_chars:
+        raise _InitialHistoryError("initial_history exceeds the OpenVINO history limit with room for a new prompt")
+    return tuple(ChatTurn(user, assistant) for user, assistant in zip(messages[::2], messages[1::2]))
 
 
 def parse_chat_session_request(payload: object) -> ChatSessionRequestDTO:
@@ -495,24 +709,70 @@ def parse_chat_session_request(payload: object) -> ChatSessionRequestDTO:
     ):
         raise ValueError("filename must be a non-empty string when provided")
     device = payload.get("device", "CPU")
-    if device not in ("CPU", "GPU"):
+    artifact_id = payload.get("artifact_id")
+    if artifact_id is not None and (
+        not isinstance(artifact_id, str) or not artifact_id.strip()
+    ):
+        raise ValueError("artifact_id must be a non-empty string when provided")
+    content_id = payload.get("content_id")
+    if content_id is not None and (
+        not isinstance(content_id, str) or not content_id.strip()
+    ):
+        raise ValueError("content_id must be a non-empty string when provided")
+    mode = payload.get("mode")
+    if "mode" in payload and mode not in (_OBSERVED_CHAT_MODE, _OPENVINO_CHAT_MODE):
+        raise ValueError("unsupported chat session mode")
+    if mode == _OBSERVED_CHAT_MODE:
+        if (
+            "device" not in payload or content_id is None
+            or not isinstance(device, str) or (device != "CPU" and not re.fullmatch(r"Vulkan[0-9]+", device))
+        ):
+            raise ValueError("observed GGUF chat requires an explicit CPU or Vulkan device and content_id")
+    elif device not in ("CPU", "GPU"):
         raise ValueError("device must be CPU or GPU")
+    initial_turns = None
+    if "initial_history" in payload:
+        if mode == _OPENVINO_CHAT_MODE:
+            if not artifact_id or not content_id or "device" not in payload:
+                raise _InitialHistoryError("OpenVINO restoration requires artifact_id, content_id and explicit device")
+        elif mode != _OBSERVED_CHAT_MODE or not artifact_id:
+            raise _InitialHistoryError("initial_history requires observed GGUF chat and artifact_id")
+        initial_turns = _parse_initial_history(payload["initial_history"], openvino=mode == _OPENVINO_CHAT_MODE)
+    fingerprint = payload.get("device_fingerprint")
+    if "device_fingerprint" in payload and (
+        mode != _OBSERVED_CHAT_MODE or device == "CPU" or not isinstance(fingerprint, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    ):
+        raise ValueError("device_fingerprint requires an observed Vulkan device and a SHA-256 fingerprint")
+    if mode == _OBSERVED_CHAT_MODE and initial_turns is not None and device != "CPU" and fingerprint is None:
+        raise ValueError("Vulkan history restoration requires device_fingerprint")
+    context_size = payload.get("context_size")
+    if "context_size" in payload and (
+        mode != _OBSERVED_CHAT_MODE or type(context_size) is not int or context_size <= 0
+    ):
+        raise ValueError("context_size requires observed GGUF chat and a positive integer")
     return ChatSessionRequestDTO(
         model_id=model_id.strip(),
         quantization=quantization.strip() if quantization is not None else None,
         filename=filename.strip() if filename is not None else None,
         device=device,
+        artifact_id=artifact_id.strip() if artifact_id is not None else None,
+        content_id=content_id.strip() if content_id is not None else None,
+        mode=mode,
+        initial_turns=initial_turns,
+        device_fingerprint=fingerprint,
+        context_size=context_size,
     )
 
 
-_CHAT_TURN_ALLOWED_FIELDS = frozenset({"prompt"})
+_CHAT_TURN_ALLOWED_FIELDS = frozenset({"prompt", "operation_id", "max_tokens"})
 
 
 def parse_chat_turn_request(payload: object) -> ChatTurnRequestDTO:
     """Validate a chat-turn payload with the same run-style strictness.
 
-    Only a single non-empty string ``prompt`` is accepted: no coercion (e.g.
-    ``{"prompt": 123}`` is rejected, never stringified) and no unknown fields.
+    A non-empty string prompt is required. The handler validates which
+    controls are supported by the session.
     """
     if not isinstance(payload, dict):
         raise ValueError("request body must be a JSON object")
@@ -524,7 +784,23 @@ def parse_chat_turn_request(payload: object) -> ChatTurnRequestDTO:
     prompt = payload["prompt"]
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
-    return ChatTurnRequestDTO(prompt=prompt)
+    operation_id = _parse_chat_operation(payload["operation_id"]) if "operation_id" in payload else None
+    max_tokens = payload.get("max_tokens")
+    if "max_tokens" in payload and (type(max_tokens) is not int or not 1 <= max_tokens <= OBSERVED_CHAT_MAX_TOKENS):
+        raise ValueError(f"max_tokens must be an integer between 1 and {OBSERVED_CHAT_MAX_TOKENS}")
+    return ChatTurnRequestDTO(prompt=prompt, operation_id=operation_id, max_tokens=max_tokens)
+
+
+def _parse_chat_operation(raw: object) -> str:
+    try:
+        if not isinstance(raw, str):
+            raise ValueError
+        operation = uuid.UUID(raw)
+        if operation.version != 4 or str(operation) != raw:
+            raise ValueError
+        return str(operation)
+    except ValueError:
+        raise ValueError("operation_id must be a canonical UUID v4") from None
 
 
 def parse_session_id(raw: str) -> str:
@@ -556,11 +832,33 @@ def _public_chat_status(session: Any) -> str:
 
 
 def _session_turn_count(session: Any) -> int:
+    if isinstance(session, OpenVINOChatSession):
+        return session.turn_count
     turns = getattr(session, "turns", ())
     try:
         return int(len(turns))
     except TypeError:
         return 0
+
+
+def _chat_generation_limits(session: Any) -> dict[str, int | str] | None:
+    if isinstance(session, OpenVINOChatSession):
+        return {
+            "min_tokens": 1,
+            "default_max_tokens": session.max_tokens,
+            "max_tokens": session.max_generation_tokens,
+            "scope": "legacy_contract",
+        }
+    if not isinstance(session, ObservedLlamaServerChatSession):
+        return None
+    context = session.context_tokens
+    return {
+        "min_tokens": 1,
+        "default_max_tokens": session.max_tokens,
+        "max_tokens": session.max_generation_tokens,
+        "scope": "session_context_ceiling" if context is not None else "legacy_contract",
+        **({"context_tokens": context} if context is not None else {}),
+    }
 
 
 @dataclass
@@ -576,6 +874,15 @@ class _ChatSessionEntry:
     session: Any
     model_id: str
     turn_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    mode: str | None = None
+    device: str | None = None
+    execution_evidence: dict[str, object] | None = None
+
+    @property
+    def openvino_cancel_supported(self) -> bool:
+        return (self.mode == _OPENVINO_CHAT_MODE and self.device == "CPU"
+                and getattr(self.session, "cancel_supported", False))
 
 
 class _ChatSessionLimitReached(Exception):
@@ -609,6 +916,10 @@ class _ChatSessionRegistry:
     def __len__(self) -> int:
         with self._lock:
             return len(self._sessions)
+
+    def has_observed_chat(self) -> bool:
+        with self._lock:
+            return any(entry.mode == _OBSERVED_CHAT_MODE for entry in self._sessions.values())
 
     def is_full(self) -> bool:
         with self._lock:
@@ -653,6 +964,8 @@ class _ChatSessionRegistry:
             entry = self._sessions.get(session_id)
             if entry is None:
                 raise _ChatSessionNotFound(session_id)
+            if self._closing:
+                raise _ChatRegistryClosing()
             if not entry.turn_lock.acquire(blocking=False):
                 raise _ChatSessionBusy(session_id)
             return entry
@@ -666,8 +979,16 @@ class _ChatSessionRegistry:
             # double release would be a bookkeeping bug worth noticing.
             _LOG.warning("end_turn released an unheld turn slot: %s", error)
 
+    def finish_observed_removal(self, session_id: str, entry: _ChatSessionEntry) -> None:
+        with self._lock:
+            if self._sessions.get(session_id) is entry:
+                del self._sessions[session_id]
+
     def claim_for_removal(self, session_id: str) -> _ChatSessionEntry:
-        """Atomically unregister an idle session and return it.
+        """Claim an idle session for close.
+
+        Keep an observed entry until the caller confirms teardown so a failed
+        close can be retried. The existing turn slot excludes new turns.
 
         Uses the same per-session claim as :meth:`begin_turn`, so a session
         generating a turn is never removed/closed underneath it (the caller
@@ -686,14 +1007,36 @@ class _ChatSessionRegistry:
         """
         with self._lock:
             entry = self._sessions.get(session_id)
-            if entry is None:
+            if self._closing or entry is None:
                 raise _ChatSessionNotFound(session_id)
             if not entry.turn_lock.acquire(blocking=False):
                 raise _ChatSessionBusy(session_id)
             # Unregister before returning: the caller closes the session only
             # after this point (see the close invariant above).
-            del self._sessions[session_id]
+            # Keep custody of an observed runtime until teardown is confirmed.
+            if entry.mode != _OBSERVED_CHAT_MODE:
+                del self._sessions[session_id]
             return entry
+
+    def begin_shutdown(self) -> None:
+        """Release turns that need a shutdown signal before handlers can finish."""
+        with self._lock:
+            self._closing = True
+            legacy_ids = [sid for sid, entry in self._sessions.items() if entry.mode is None]
+            legacy = [self._sessions.pop(sid) for sid in legacy_ids]
+            retained = list(self._sessions.values())
+
+        # Legacy GGUF has no cooperative operation. Detach it before closing.
+        # Keep the other entries until after the join, including observed
+        # runtimes whose process exit still needs to be confirmed.
+        for entry in (*legacy, *retained):
+            try:
+                if entry.mode == _OPENVINO_CHAT_MODE:
+                    entry.session.begin_shutdown()
+                else:
+                    entry.session.close()
+            except Exception:
+                _LOG.exception("Chat session shutdown could not be initiated")
 
     def close_all(self) -> None:
         """Close every registered session; one bad session never blocks others.
@@ -725,6 +1068,7 @@ class _ChatSessionRegistry:
             self._closing = True
             entries = list(self._sessions.items())
             self._sessions.clear()
+        failures = []
         for session_id, entry in entries:
             try:
                 entry.session.close()
@@ -734,6 +1078,10 @@ class _ChatSessionRegistry:
                 _LOG.warning(
                     "close_all: closing chat session %s failed: %r",
                     session_id, error)
+                if entry.mode == _OBSERVED_CHAT_MODE:
+                    failures.append(session_id)
+        if failures:
+            raise RuntimeObservationError("Observed GGUF runtime shutdown was not confirmed")
 
 
 def _execution_projection(
@@ -776,6 +1124,132 @@ def _runtime_metrics_projection(
         "load_time_seconds": metrics.load_time_seconds,
         "total_time_seconds": metrics.total_time_seconds,
         "source": metrics.source.value,
+        **({"generation_time_seconds": metrics.generation_time_seconds}
+           if metrics.generation_time_seconds is not None else {}),
+        **({
+            "input_tokens": metrics.input_tokens,
+            "generation_time_seconds": metrics.generation_time_seconds,
+            "ttft_seconds": metrics.ttft_seconds,
+            "tpot_seconds": metrics.tpot_seconds,
+            "inference_time_seconds": metrics.inference_time_seconds,
+            "request_time_seconds": metrics.request_time_seconds,
+            "requested_device": "CPU",
+            "scope": "turn",
+        } if metrics.source is RuntimeMetricSource.OPENVINO_GENAI else {}),
+    }
+
+
+def _device_projection(device: RuntimeDevice | None) -> dict[str, object] | None:
+    """Allow-list process-reported device facts; never infer a device."""
+    if device is None:
+        return None
+    return {"identifier": device.identifier, "name": device.name}
+
+
+def _chat_device_fingerprint(device: RuntimeDevice | None) -> str | None:
+    identity = device.physical_identity if device is not None else None
+    if identity is None or not identity.verified:
+        return None
+    # The ordinal and the display name can change across runtime invocations.
+    binding = (identity.pci_bdf, identity.vendor_id, identity.device_id)
+    return hashlib.sha256(_json_bytes({"pci": binding})).hexdigest()
+
+
+def _physical_identity_projection(
+    device: RuntimeDevice | None,
+) -> dict[str, object] | None:
+    """Project PCI identity independently from the runtime device reference."""
+    if device is None:
+        return None
+    identity = device.physical_identity
+    return {
+        "status": identity.status.value if identity is not None else "unknown",
+        "pci_bdf": identity.pci_bdf if identity is not None else None,
+        "vendor_id": (
+            identity.vendor_id.removeprefix("0x").lower()
+            if identity is not None and identity.vendor_id is not None else None
+        ),
+        "device_id": (
+            identity.device_id.removeprefix("0x").lower()
+            if identity is not None and identity.device_id is not None else None
+        ),
+    }
+
+
+def _offload_projection(
+    evidence: GpuOffloadEvidence | None,
+) -> dict[str, object]:
+    """Project classified layer-placement evidence without re-parsing logs."""
+    placement = (
+        {"complete": "full"}.get(evidence.placement.value, evidence.placement.value)
+        if evidence is not None else "unknown"
+    )
+    return {
+        "status": placement,
+        "layers_offloaded": evidence.offloaded_layers if evidence is not None else None,
+        "layers_total": evidence.total_layers if evidence is not None else None,
+        "reason": evidence.evidence_category if evidence is not None else "no_evidence",
+    }
+
+
+def _chat_execution_evidence(
+    requested_device: str, evidence: RuntimeArtifactEvidence,
+) -> dict[str, object]:
+    """Project display facts from the load already authorized for this session."""
+    observed = evidence.selected_device
+    return {
+        "engine": "llama.cpp",
+        "requested_device": requested_device,
+        "acceleration": "CPU" if requested_device == "CPU" else "Vulkan",
+        # The observed CPU path requires positive CPU load logs.
+        "device": {"identifier": "CPU", "name": "CPU"} if requested_device == "CPU" else _device_projection(observed),
+        "physical_identity": _physical_identity_projection(observed),
+        "offload": _offload_projection(evidence.offload_evidence),
+        "source": "runtime_load_observation",
+    }
+
+
+def _chat_context_capabilities(
+    observer: LlamaServerLoadObserver, resolver: ModelArtifactResolver, artifact: ArtifactDTO,
+) -> dict[str, object] | None:
+    devices = ["CPU"]
+    if observer.vulkan_device is not None:
+        devices.append(observer.vulkan_device.identifier)
+    if not artifact.model_id or not artifact.artifact_id:
+        return None
+    try:
+        resolved = resolver.resolve(artifact.model_id, artifact_id=artifact.artifact_id, content_id=artifact.content_id)
+    except ModelArtifactResolutionError:
+        return None
+    policy = observer.chat_context_policy(resolved.path)
+    if policy is None:
+        return None
+    return {
+        "default_tokens": OBSERVED_CHAT_DEFAULT_CONTEXT,
+        "profiles": {device: policy.validated_profiles() for device in devices},
+        "pending": {device: [4096] if policy.max_tokens >= 4096 else [] for device in devices},
+        "flexible": {device: policy.capabilities() for device in devices},
+    }
+
+
+def _execution_evidence_projection(
+    result: ExecutionResult,
+) -> dict[str, object]:
+    """Public, bounded projection of final-run backend/device/offload facts."""
+    evidence = getattr(result, "offload_evidence", None)
+    device = evidence.runtime_device if evidence is not None else None
+    diagnostics = result.diagnostics
+    backend = (evidence.backend if evidence is not None else None)
+    if backend is None and diagnostics is not None:
+        backend = diagnostics.requested_backend
+    if isinstance(backend, str):
+        backend = backend.lower()
+        backend = "Vulkan" if backend == "vulkan" else backend.upper()
+    return {
+        "backend": backend,
+        "device": _device_projection(device),
+        "physical_identity": _physical_identity_projection(device),
+        "offload": _offload_projection(evidence),
     }
 
 
@@ -800,6 +1274,7 @@ def run_response_from_execution(
         warnings=tuple(result.warnings),
         execution=_execution_projection(result.diagnostics),
         runtime_metrics=_runtime_metrics_projection(result.runtime_metrics),
+        execution_evidence=_execution_evidence_projection(result),
     )
 
 
@@ -822,12 +1297,32 @@ def _admission_body(admission: EvaluationAdmission) -> dict[str, object]:
 
 def _admission_denied_body(
     admission: EvaluationAdmission,
+    *,
+    error_code: str | None = None,
 ) -> dict[str, object]:
-    """B9.51 section 5.3: the 403 body for a completed-but-denied evaluation."""
-    return {
-        "error": "execution refused by compatibility admission",
-        "admission": _admission_body(admission),
-    }
+    """B9.51 section 5.3: the 403 body for a completed-but-denied evaluation.
+
+    When ``error_code`` is not given, it is inferred from
+    ``admission.status``/``admission.verdict``:
+    ``verdict="blocked"`` -> ``MODEL_INCOMPATIBLE``,
+    ``verdict="insufficient_evidence"`` -> ``ADMISSION_INSUFFICIENT_EVIDENCE``,
+    otherwise (``verdict is None``) -> ``ADMISSION_NOT_EVALUATED``.
+    Callers that know the precise reason (e.g. runtime unavailable) may pass
+    a more specific code explicitly.
+    """
+    if error_code is None:
+        verdict = admission.verdict
+        if verdict == "blocked":
+            error_code = ERROR_CODE_MODEL_INCOMPATIBLE
+        elif verdict == "insufficient_evidence":
+            error_code = ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE
+        else:
+            error_code = ERROR_CODE_ADMISSION_NOT_EVALUATED
+    return _error_body(
+        error_code,
+        "execution refused by compatibility admission",
+        admission=_admission_body(admission),
+    )
 
 
 #: B9.51 section 5.2 keeps ``404`` for "model id not in the local catalog",
@@ -849,10 +1344,11 @@ def _evaluation_failed_body() -> dict[str, object]:
     ever minted, so nothing was authorized. The cause stays in the server log
     -- no exception type, message, traceback or path reaches the client.
     """
-    return {
-        "error": "compatibility evaluation failed",
-        "admission": {"status": "blocked", "verdict": None},
-    }
+    return _error_body(
+        ERROR_CODE_EVALUATION_ERROR,
+        "compatibility evaluation failed",
+        admission={"status": "blocked", "verdict": None},
+    )
 
 
 def _model_dto(spec: ModelSpec) -> ModelDTO:
@@ -885,9 +1381,11 @@ def _artifact_dto(entry: StoredArtifact) -> ArtifactDTO:
             filename=None,
             quantization=None,
             backend=None,
+            format=None,
             size_bytes=None,
             state=entry.state.value,
             artifact_id=None,
+            content_id=None,
             message="invalid manifest" if entry.message else None,
         )
     return ArtifactDTO(
@@ -895,9 +1393,11 @@ def _artifact_dto(entry: StoredArtifact) -> ArtifactDTO:
         filename=artifact.filename,
         quantization=artifact.quantization,
         backend=artifact.backend,
+        format=artifact.format,
         size_bytes=artifact.size_bytes,
         state=entry.state.value,
         artifact_id=artifact.artifact_id,
+        content_id=artifact.content_id,
         message=entry.message,
     )
 
@@ -908,7 +1408,7 @@ def list_model_dtos(catalog: tuple[ModelSpec, ...] | None = None) -> list[ModelD
     return [_model_dto(spec) for spec in specs]
 
 
-def list_artifact_dtos(store: ModelStore) -> list[ArtifactDTO]:
+def list_artifact_dtos(store: ModelStore, *, verify_openvino: bool = False) -> list[ArtifactDTO]:
     """Map the local artifact store into deterministic API DTOs.
 
     Valid artifacts are sorted by ``(model_id, filename, artifact_id)``;
@@ -916,6 +1416,13 @@ def list_artifact_dtos(store: ModelStore) -> list[ArtifactDTO]:
     path so the result is fully deterministic.
     """
     entries = store.list_artifacts()
+    if verify_openvino:
+        entries = [
+            store.inspect_manifest(entry.manifest_path, verify=True)
+            if entry.artifact is not None and entry.artifact.backend == "openvino"
+            else entry
+            for entry in entries
+        ]
     valid = sorted(
         (entry for entry in entries if entry.artifact is not None),
         key=lambda e: (e.artifact.model_id, e.artifact.filename, e.artifact.artifact_id),
@@ -945,6 +1452,8 @@ def _make_handler(
     run_lock: threading.Lock,
     chat_dependencies: ChatDependencies | None = None,
     chat_registry: _ChatSessionRegistry | None = None,
+    server_load_observer: LlamaServerLoadObserver | None = None,
+    observed_content_id: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build a handler class with the injected core dependencies."""
     from urllib.parse import urlsplit
@@ -977,10 +1486,16 @@ def _make_handler(
             except ValueError:
                 length = -1
             if length > MAX_REQUEST_BODY_BYTES:
-                self._send_json(413, {"error": "request body too large"})
+                self._send_json(
+                    413,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "request body too large"),
+                )
                 return True
             if length > 0:
-                self._send_json(400, {"error": "GET requests must not include a body"})
+                self._send_json(
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "GET requests must not include a body"),
+                )
                 return True
             return False
 
@@ -992,31 +1507,91 @@ def _make_handler(
                 payload = {"models": [dto.to_dict() for dto in list_model_dtos(catalog)]}
                 self._send_json(200, payload)
             elif path == "/v1/artifacts":
-                payload = {"artifacts": [dto.to_dict() for dto in list_artifact_dtos(store)]}
+                entries = []
+                vulkan = server_load_observer.vulkan_device if server_load_observer is not None else None
+                openvino_devices = None
+                for dto in list_artifact_dtos(store, verify_openvino=True):
+                    item = dto.to_dict()
+                    if (
+                        dto.backend == "openvino" and dto.state == "verified"
+                        and (dto.format or "").strip().lower() == "openvino ir"
+                        and dto.artifact_id and dto.content_id
+                    ):
+                        if openvino_devices is None:
+                            openvino_devices = []
+                            try:
+                                runtime = _detect_openvino_runtime()
+                            except (ImportError, OSError, RuntimeError) as error:
+                                self.log_error("OpenVINO device discovery failed: %r", error)
+                            else:
+                                if runtime.available and runtime.genai_available:
+                                    openvino_devices = [
+                                        device for device in ("CPU", "GPU")
+                                        if device in runtime.supported_devices
+                                    ]
+                        if openvino_devices:
+                            item["openvino_chat_devices"] = openvino_devices
+                            item["chat_restore_supported"] = True
+                    if (
+                        server_load_observer is not None and observed_content_id is not None
+                        and dto.content_id == observed_content_id
+                        and (dto.format or "").strip().lower() == "gguf"
+                        and dto.state in ("downloaded", "verified")
+                    ):
+                        item["chat_restore_supported"] = True
+                        context = _chat_context_capabilities(
+                            server_load_observer, ModelArtifactResolver(store, models=catalog), dto,
+                        )
+                        if context is not None:
+                            item["chat_context"] = context
+                        if vulkan is not None:
+                            item["chat_vulkan"] = {
+                                **_device_projection(vulkan),
+                                "device_fingerprint": _chat_device_fingerprint(vulkan),
+                            }
+                    entries.append(item)
+                payload = {"artifacts": entries}
                 self._send_json(200, payload)
             elif path.startswith("/v1/chat/sessions/"):
                 remainder = path[len("/v1/chat/sessions/"):]
                 if not remainder or "/" in remainder:
-                    self._send_json(404, {"error": "not found"})
+                    self._send_json(
+                        404, _error_body(ERROR_CODE_ROUTE_NOT_FOUND, "not found")
+                    )
                     return
                 try:
                     session_id = parse_session_id(remainder)
                 except ValueError as error:
-                    self._send_json(400, {"error": str(error)})
+                    self._send_json(
+                        400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                    )
                     return
                 entry = sessions.get(session_id)
                 if entry is None:
-                    self._send_json(404, {"error": "chat session not found"})
+                    self._send_json(
+                        404,
+                        _error_body(ERROR_CODE_CHAT_SESSION_NOT_FOUND, "chat session not found"),
+                    )
                     return
+                status = _public_chat_status(entry.session)
                 dto = ChatSessionResponseDTO(
                     session_id=session_id,
                     model_id=entry.model_id,
-                    status=_public_chat_status(entry.session),
+                    status=status,
                     turn_count=_session_turn_count(entry.session),
+                    mode=entry.mode,
+                    device=entry.device,
+                    generation_limits=_chat_generation_limits(entry.session),
+                    context_size=entry.session.context_size if entry.mode == _OBSERVED_CHAT_MODE else None,
+                    openvino_identity=entry.session.identity if entry.mode == _OPENVINO_CHAT_MODE else None,
+                    openvino_cancel_supported=entry.openvino_cancel_supported,
+                    execution_evidence=entry.execution_evidence if status in ("ready", "generating") else None,
                 )
                 self._send_json(200, dto.to_json())
             else:
-                self._send_json(404, {"error": "not found"})
+                self._send_json(
+                    404, _error_body(ERROR_CODE_ROUTE_NOT_FOUND, "not found")
+                )
 
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
             try:
@@ -1028,7 +1603,9 @@ def _make_handler(
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
 
@@ -1047,15 +1624,22 @@ def _make_handler(
                 length = int(raw_length)
             except ValueError:
                 self._body_error_sent = True
-                self._send_json(400, {"error": "invalid Content-Length"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "invalid Content-Length")
+                )
                 return None
             if length < 0:
                 self._body_error_sent = True
-                self._send_json(400, {"error": "invalid Content-Length"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "invalid Content-Length")
+                )
+                return None
                 return None
             if length > MAX_REQUEST_BODY_BYTES:
                 self._body_error_sent = True
-                self._send_json(413, {"error": "request body too large"})
+                self._send_json(
+                    413, _error_body(ERROR_CODE_REQUEST_INVALID, "request body too large")
+                )
                 # Let the client finish its upload and read the 413 instead
                 # of closing on its in-flight bytes (TCP RST → client-side
                 # BrokenPipeError). Bounded; oversized beyond the cap closes
@@ -1068,7 +1652,9 @@ def _make_handler(
                 return self.rfile.read(length)
             except OSError:
                 self._body_error_sent = True
-                self._send_json(400, {"error": "could not read request body"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "could not read request body")
+                )
                 return None
 
         def _read_json_body(self) -> object | None:
@@ -1081,15 +1667,21 @@ def _make_handler(
                 # ``_read_body`` already answered (invalid length / 413 / read
                 # error).
                 if not getattr(self, "_body_error_sent", False):
-                    self._send_json(400, {"error": "request body is required"})
+                    self._send_json(
+                        400, _error_body(ERROR_CODE_REQUEST_INVALID, "request body is required")
+                    )
                 return None
             if not raw.strip():
-                self._send_json(400, {"error": "request body is required"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "request body is required")
+                )
                 return None
             try:
                 return json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                self._send_json(400, {"error": "invalid JSON"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "invalid JSON")
+                )
                 return None
 
         def _admit_or_respond(
@@ -1129,17 +1721,39 @@ def _make_handler(
                 )
                 self._send_json(500, _evaluation_failed_body())
                 return None
-            admission = to_admission(evaluation)
+            admission = apply_policy_to_admission(evaluation).admission
             # 404 is answered BEFORE the gate (see _MODEL_NOT_FOUND_PREFIX):
             # a model that does not exist is not "incompatible", it is absent.
+            blocking_outcome = str(getattr(evaluation, "blocking_outcome", "") or "")
             if (
                 getattr(evaluation, "status", "") == "blocked"
-                and str(getattr(evaluation, "blocking_outcome", "") or "").startswith(
-                    _MODEL_NOT_FOUND_PREFIX
-                )
+                and blocking_outcome.startswith(_MODEL_NOT_FOUND_PREFIX)
             ):
                 self._send_json(
-                    404, {"error": evaluation.blocking_outcome}
+                    404,
+                    _error_body(ERROR_CODE_MODEL_NOT_FOUND, evaluation.blocking_outcome),
+                )
+                return None
+            # Runtime unavailable: distinguish not-found from unusable using
+            # the availability captured in the evaluation's capability by
+            # evaluate_model_compatibility. Never infer from status/verdict
+            # alone; the real runtime result is the source of truth.
+            capability = getattr(evaluation, "capability", None)
+            if (
+                getattr(evaluation, "status", "") == "blocked"
+                and blocking_outcome.startswith("Runtime is not available:")
+                and capability is not None
+            ):
+                if capability.availability is RuntimeAvailability.NOT_FOUND:
+                    err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                elif capability.availability is RuntimeAvailability.FOUND_UNUSABLE:
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                else:
+                    # Fallback for unexpected availability states: unusable.
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                self._send_json(
+                    403,
+                    _admission_denied_body(admission, error_code=err_code),
                 )
                 return None
             try:
@@ -1152,6 +1766,237 @@ def _make_handler(
                 self._send_json(403, _admission_denied_body(admission))
                 return None
             return admission
+
+        def _prepare_run_or_respond(self, request: RunRequestDTO, scope: ExitStack | None = None):
+            """Resolve the run target before strict evaluation and admission."""
+            observer = (
+                server_load_observer
+                if observed_content_id is None or request.content_id == observed_content_id
+                else None
+            )
+            if (
+                observer is None and server_load_observer is not None
+                and server_load_observer.vulkan_device is not None and request.backend == "Vulkan"
+            ):
+                self._send_json(422, _error_body(
+                    ERROR_CODE_EXECUTION_PREPARATION_FAILED, "Observed Vulkan requires the configured GGUF content_id",
+                ))
+                return None
+            observed_kwargs = {}
+            if observer is not None and sessions.has_observed_chat():
+                self._send_json(
+                    409, _error_body(ERROR_CODE_LOCK_BUSY, "The observed llama-server is reserved by a chat session")
+                )
+                return None
+            if observer is None:
+                dependencies = compose_execute_model_dependencies(model_store=store)
+            else:
+                vulkan = observer.vulkan_device if request.backend == "Vulkan" else None
+                if scope is None or (request.backend != "CPU" and vulkan is None) or request.max_tokens is None:
+                    self._send_json(
+                        422, _error_body(
+                            ERROR_CODE_EXECUTION_PREPARATION_FAILED,
+                            "Observed llama-server requires an explicit CPU or configured Vulkan backend and max_tokens",
+                        )
+                    )
+                    return None
+                dependencies = ExecuteModelDependencies(
+                    model_store=store, models=catalog,
+                    capability_provider=lambda: observer.capability,
+                )
+
+                def observe(target):
+                    diagnostics = {"report": lambda message: self.log_message("%s", message)} if vulkan else {}
+                    try:
+                        receipt, details = scope.enter_context(observer.observe(target, **diagnostics))
+                    except (RuntimeObservationError, OSError) as error:
+                        if vulkan is not None:
+                            self.log_error("Observed Vulkan load rejected: %s", error)
+                        raise
+                    self.log_message(
+                        "Observed llama-server pid=%d ready=%.3fs health=%s content_id=%s",
+                        details.pid, details.ready_seconds, details.health, target.content_id,
+                    )
+                    return receipt
+
+                observed_kwargs["observed_load_producer"] = observe
+                if vulkan is not None:
+                    observed_kwargs["requested_device_id"] = vulkan.identifier
+                    observed_kwargs["requested_physical_identity"] = vulkan.physical_identity
+
+            # Pre-resolve by explicit artifact identity when provided, so
+            # evaluation, admission and execution are all bound to the same
+            # artefact. When neither artifact_id nor content_id is given,
+            # resolution falls back to the existing quantization/filename
+            # selectors inside prepare_execute_evaluation.
+            resolved_model_artifact = None
+            if request.artifact_id is not None or request.content_id is not None:
+                try:
+                    resolver = ModelArtifactResolver(store)
+                    resolved_model_artifact = resolver.resolve(
+                        request.model_id,
+                        artifact_id=request.artifact_id,
+                        content_id=request.content_id,
+                    )
+                except ModelArtifactResolutionError as error:
+                    message = str(error)
+                    if (
+                        "No local artifact is installed" in message
+                        or "not found" in message.lower()
+                    ):
+                        self._send_json(
+                            404,
+                            _error_body(ERROR_CODE_MODEL_NOT_FOUND, message),
+                        )
+                    elif "Ambiguous" in message:
+                        self._send_json(
+                            409,
+                            _error_body(
+                                ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE,
+                                message,
+                            ),
+                        )
+                    else:
+                        self._send_json(
+                            422,
+                            _error_body(
+                                ERROR_CODE_EXECUTION_PREPARATION_FAILED, message
+                            ),
+                        )
+                    return None
+
+            if observer is not None and observed_content_id is not None and (
+                resolved_model_artifact is None
+                or (resolved_model_artifact.artifact.format or "").strip().lower() != "gguf"
+            ):
+                self._send_json(
+                    422, _error_body(
+                        ERROR_CODE_EXECUTION_PREPARATION_FAILED,
+                        "Observed llama-server requires the configured GGUF artifact",
+                    )
+                )
+                return None
+
+            try:
+                prepared = prepare_execute_evaluation(
+                    request.model_id,
+                    quantization=request.quantization,
+                    filename=request.filename,
+                    backend_preference=request.backend,
+                    dependencies=dependencies,
+                    resolved_model_artifact=resolved_model_artifact,
+                    **observed_kwargs,
+                )
+            except ExecutionDestinationError as error:
+                # A requested backend is never replaced with another target.
+                status = (
+                    404
+                    if error.code == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value
+                    else 422
+                )
+                if error.code == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value:
+                    err_code = ERROR_CODE_MODEL_NOT_FOUND
+                else:
+                    err_code = ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE
+                self._send_json(
+                    status, _error_body(err_code, error.message)
+                )
+                return None
+            except ExecuteAdmissionDeniedError as error:
+                # Structured classification of the admission denial using the
+                # capability carried by the exception. ``prepared`` does not
+                # exist yet because ``prepare_execute_evaluation`` raised before
+                # returning. Only NOT_FOUND and FOUND_UNUSABLE are mapped to
+                # the specific 403 codes; UNKNOWN/PROBE_ERROR/None/AVAILABLE
+                # fall through to the generic 422 preparation failure.
+                capability = getattr(error, "capability", None)
+                availability = (
+                    getattr(capability, "availability", None)
+                    if capability is not None
+                    else None
+                )
+                if availability is RuntimeAvailability.NOT_FOUND:
+                    err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                    admission = getattr(error, "admission", None)
+                    self._send_json(
+                        403, _admission_denied_body(admission, error_code=err_code)
+                    )
+                    return None
+                if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                    admission = getattr(error, "admission", None)
+                    self._send_json(
+                        403, _admission_denied_body(admission, error_code=err_code)
+                    )
+                    return None
+                self._send_json(
+                    422,
+                    _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                )
+                return None
+            except ExecutePreparationError as error:
+                self._send_json(
+                    422,
+                    _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                )
+                return None
+            except Exception as error:
+                self.log_error(
+                    "compatibility evaluation failed for %s: %r",
+                    request.model_id,
+                    error,
+                )
+                self._send_json(500, _evaluation_failed_body())
+                return None
+
+            evaluation = prepared.evaluation
+            if (
+                getattr(evaluation, "status", "") == "blocked"
+                and str(getattr(evaluation, "blocking_outcome", "") or "").startswith(
+                    _MODEL_NOT_FOUND_PREFIX
+                )
+            ):
+                self._send_json(
+                    404,
+                    _error_body(ERROR_CODE_MODEL_NOT_FOUND, evaluation.blocking_outcome),
+                )
+                return None
+            try:
+                _check_admission(prepared.admission)
+            except ExecuteAdmissionDeniedError as error:
+                # Classify using the evaluation's capability when available,
+                # matching the same classification used for exceptions raised
+                # from prepare_execute_evaluation. UNKNOWN/PROBE_ERROR/None
+                # fall through to the generic admission-denied body.
+                capability = getattr(prepared.evaluation, "capability", None)
+                availability = (
+                    getattr(capability, "availability", None)
+                    if capability is not None
+                    else None
+                )
+                if availability is RuntimeAvailability.NOT_FOUND:
+                    err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                    self._send_json(
+                        403, _admission_denied_body(prepared.admission, error_code=err_code)
+                    )
+                    return None
+                if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                    self._send_json(
+                        403, _admission_denied_body(prepared.admission, error_code=err_code)
+                    )
+                    return None
+                self._send_json(
+                    403, _admission_denied_body(prepared.admission)
+                )
+                return None
+            if observer is not None:
+                self.log_message(
+                    "Observed run admitted: verdict=%s content_id=%s checks=%s",
+                    prepared.admission.verdict, prepared.admission.content_id,
+                    {c.name: c.status.value for c in prepared.evaluation.evaluation.result.checks},
+                )
+            return prepared
 
         def _handle_run(self) -> None:
             """Validate ``POST /v1/run`` and execute it under the global lock.
@@ -1171,7 +2016,8 @@ def _make_handler(
             media_type = content_type.split(";")[0].strip().lower()
             if media_type != "application/json":
                 self._send_json(
-                    400, {"error": "Content-Type must be application/json"}
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "Content-Type must be application/json"),
                 )
                 return
             payload = self._read_json_body()
@@ -1180,60 +2026,77 @@ def _make_handler(
             try:
                 request = parse_run_request(payload)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             if not run_lock.acquire(blocking=False):
                 self._send_json(
-                    409, {"error": "another execution is already running"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "another execution is already running"),
                 )
                 return
             try:
-                admission = self._admit_or_respond(request.model_id, request)
-                if admission is None:
-                    return
-                try:
-                    result = execute_model(
-                        model_id=request.model_id,
-                        prompt=request.prompt,
-                        quantization=request.quantization,
-                        filename=request.filename,
-                        timeout_seconds=request.timeout,
-                        admission=admission,
-                        dependencies=compose_execute_model_dependencies(),
+                with ExitStack() as scope:
+                    prepared = (
+                        self._prepare_run_or_respond(request, scope)
+                        if server_load_observer is not None
+                        else self._prepare_run_or_respond(request)
                     )
-                except ExecuteAdmissionDeniedError as error:
-                    # Defence in depth: the gate inside ``execute_model``
-                    # refused (B9.51 section 5.2 maps this to 403). Unreachable
-                    # while the pre-check above runs, and kept deliberately: a
-                    # rejection must never be reported as anything else.
-                    self.log_error("admission denied at execution: %r", error)
-                    self._send_json(403, _admission_denied_body(admission))
-                    return
-                except ExecutePreparationError as error:
-                    # 422 keeps its ratified meaning and its ``{"error"}``
-                    # shape; the optional ``warnings`` are additive.
-                    body: dict[str, object] = {"error": error.message}
-                    if error.warnings:
-                        body["warnings"] = list(error.warnings)
-                    self._send_json(422, body)
-                    return
-                if not result.success:
-                    # The use case reports a failed run as a result, not an
-                    # exception; the legacy 503 for "the runtime could not
-                    # complete this run" is preserved verbatim.
-                    detail = (
-                        result.error.message
-                        if result.error is not None
-                        else "execution failed"
-                    )
-                    self._send_json(503, {"error": detail})
-                    return
+                    if prepared is None:
+                        return
+                    try:
+                        result = execute_model(
+                            model_id=request.model_id,
+                            prompt=request.prompt,
+                            quantization=request.quantization,
+                            filename=request.filename,
+                            timeout_seconds=request.timeout,
+                            max_tokens=request.max_tokens,
+                            backend_preference=request.backend,
+                            prepared_evaluation=prepared,
+                            dependencies=prepared.dependencies,
+                        )
+                    except ExecuteAdmissionDeniedError as error:
+                        # Defence in depth: the gate inside ``execute_model``
+                        # refused (B9.51 section 5.2 maps this to 403). Unreachable
+                        # while the pre-check above runs, and kept deliberately: a
+                        # rejection must never be reported as anything else.
+                        self.log_error("admission denied at execution: %r", error)
+                        self._send_json(403, _admission_denied_body(prepared.admission))
+                        return
+                    except ExecutePreparationError as error:
+                        # 422 keeps its ratified meaning and its ``{"error"}``
+                        # shape; the optional ``warnings`` are additive.
+                        body: dict[str, object] = {
+                            "error": error.message,
+                            "error_code": ERROR_CODE_EXECUTION_PREPARATION_FAILED,
+                        }
+                        if error.warnings:
+                            body["warnings"] = list(error.warnings)
+                        self._send_json(422, body)
+                        return
+                    if not result.success:
+                        # The use case reports a failed run as a result, not an
+                        # exception; the legacy 503 for "the runtime could not
+                        # complete this run" is preserved verbatim.
+                        detail = (
+                            result.error.message
+                            if result.error is not None
+                            else "execution failed"
+                        )
+                        self._send_json(
+                            503, _error_body(ERROR_CODE_EXECUTION_FAILED, detail)
+                        )
+                        return
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
                 return
@@ -1241,6 +2104,260 @@ def _make_handler(
                 run_lock.release()
             self._send_json(
                 200, run_response_from_execution(request.model_id, result).to_dict()
+            )
+
+        def _open_observed_chat(self, request: ChatSessionRequestDTO) -> None:
+            observer = server_load_observer
+            if observer is None or observed_content_id is None or request.content_id != observed_content_id:
+                self._send_json(422, _error_body(
+                    "CHAT_OBSERVED_UNAVAILABLE", "Observed GGUF chat is not configured for this content"
+                ))
+                return
+            vulkan = observer.vulkan_device if request.device != "CPU" else None
+            if request.device != "CPU" and (vulkan is None or vulkan.identifier != request.device):
+                self._send_json(422, _error_body(
+                    "CHAT_VULKAN_UNAVAILABLE", "Requested Vulkan device is not configured for observed GGUF chat",
+                ))
+                return
+            if request.device_fingerprint is not None and request.device_fingerprint != _chat_device_fingerprint(vulkan):
+                self._send_json(422, _error_body(
+                    "CHAT_VULKAN_IDENTITY_MISMATCH", "The requested Vulkan device has a different PCI identity",
+                ))
+                return
+            target_selection = {
+                "backend_preference": "Vulkan", "requested_device_id": vulkan.identifier,
+                "requested_physical_identity": vulkan.physical_identity,
+            } if vulkan is not None else {"backend_preference": "CPU"}
+            if sessions.has_observed_chat():
+                self._send_json(409, _error_body(ERROR_CODE_LOCK_BUSY, "An observed GGUF session already exists"))
+                return
+
+            resolver = ModelArtifactResolver(store, models=catalog)
+            dependencies = ExecuteModelDependencies(
+                model_store=store, models=catalog, capability_provider=lambda: observer.capability,
+            )
+            receipt: VerifiedGGUFLoad | None = None
+            pid: int | None = None
+            context_tokens: int | None = None
+            execution_evidence = None
+            stop_owned = None
+            scope = ExitStack()
+
+            def authorize(resolved: ResolvedModelArtifact | None = None) -> VerifiedGGUFLoad:
+                nonlocal receipt, pid, execution_evidence
+                if resolved is None:
+                    resolved = resolver.resolve(
+                        request.model_id, quantization=request.quantization, filename=request.filename,
+                        artifact_id=request.artifact_id, content_id=request.content_id,
+                    )
+                artifact = resolved.artifact
+                if (artifact.format or "").strip().lower() != "gguf" or artifact.content_id != observed_content_id:
+                    raise ExecutePreparationError("Persistent chat requires the configured GGUF content")
+                observation_error: RuntimeObservationError | OSError | None = None
+
+                def observe(target: GGUFLoadTarget) -> VerifiedGGUFLoad:
+                    nonlocal receipt, pid, context_tokens, stop_owned, observation_error
+                    try:
+                        if receipt is None:
+                            diagnostics = {"report": lambda message: self.log_message("%s", message)} if vulkan else {}
+                            receipt, details = scope.enter_context(observer.observe(
+                                target, persistent_chat=True,
+                                **({"context_size": request.context_size} if request.context_size is not None else {}),
+                                **diagnostics,
+                            ))
+                            pid = details.pid
+                            context_tokens = details.context_tokens
+                            stop_owned = details.stop_owned
+                            self.log_message(
+                                "Observed GGUF chat load pid=%d content_id=%s health=%s",
+                                pid, target.content_id, details.health,
+                            )
+                        else:
+                            receipt = receipt.chat_receipt_for(target)
+                        return receipt
+                    except (RuntimeObservationError, OSError) as error:
+                        observation_error = error
+                        raise
+
+                try:
+                    prepared = prepare_execute_evaluation(
+                        request.model_id, quantization=request.quantization, filename=request.filename,
+                        dependencies=dependencies,
+                        resolved_model_artifact=resolved, observed_load_producer=observe,
+                        **target_selection,
+                    )
+                except ExecuteAdmissionDeniedError:
+                    if observation_error is not None:
+                        raise observation_error
+                    raise
+                _check_admission(prepared.admission)
+                _validate_prepared_evaluation(prepared)
+                validate_admission_content_binding(prepared.admission, prepared.destination.artifact)
+                if receipt is None or prepared.evaluation.verified_load is not receipt:
+                    raise ExecutePreparationError("Persistent chat has no valid evidence for the prepared destination")
+                evidence = receipt.evidence_for(receipt.target)
+                if evidence is not prepared.evaluation.runtime_artifact_evidence:
+                    raise ExecutePreparationError("Persistent chat has no valid evidence for the prepared destination")
+                if execution_evidence is None:
+                    execution_evidence = _chat_execution_evidence(request.device, evidence)
+                self.log_message(
+                    "Observed GGUF chat authorized pid=%d content_id=%s verdict=%s device=%s",
+                    pid, artifact.content_id, prepared.admission.verdict, request.device,
+                )
+                return receipt
+
+            try:
+                # Give unsupported formats a clear error before launching a process.
+                resolved = resolver.resolve(
+                    request.model_id, quantization=request.quantization, filename=request.filename,
+                    artifact_id=request.artifact_id, content_id=request.content_id,
+                )
+                if (
+                    (resolved.artifact.format or "").strip().lower() != "gguf"
+                    or resolved.path is None or not has_chat_template(resolved.path)
+                ):
+                    raise ExecutePreparationError("Persistent GGUF chat requires a model chat template")
+                authorized_load = authorize(resolved)
+                if request.context_size is not None:
+                    if context_tokens is None:
+                        raise RuntimeContextVerificationError("llama-server did not report a verified slot context")
+                    if context_tokens != request.context_size:
+                        raise RuntimeContextMismatchError(request.context_size, context_tokens)
+                if pid is None or stop_owned is None:
+                    raise ExecutePreparationError("Persistent chat has no observed process")
+                if request.context_size is not None and request.initial_turns:
+                    try:
+                        authorized_load.verify_chat_history_fits(observed_chat_messages(request.initial_turns))
+                    except RuntimeContextLimitError:
+                        scope.close()
+                        self._send_json(422, _error_body(
+                            "CHAT_CONTEXT_EXCEEDED", "The saved history exceeds the requested context",
+                        ))
+                        return
+                release_server = stop_owned
+
+                def release() -> None:
+                    release_server()
+                    scope.close()
+
+                session = ObservedLlamaServerChatSession(
+                    authorize, release, pid, context_tokens=context_tokens,
+                    initial_turns=request.initial_turns or (),
+                    context_size=context_tokens if request.context_size is not None else None,
+                )
+            except ModelArtifactResolutionError as error:
+                scope.close()
+                self._send_json(404, _error_body(ERROR_CODE_MODEL_NOT_FOUND, str(error)))
+                return
+            except ExecuteAdmissionDeniedError as error:
+                scope.close()
+                if error.admission is None:
+                    self._send_json(403, _error_body(ERROR_CODE_ADMISSION_NOT_EVALUATED, "execution denied"))
+                else:
+                    self._send_json(403, _admission_denied_body(error.admission))
+                return
+            except RuntimeContextProfileError as error:
+                scope.close()
+                self._send_json(422, _error_body("CHAT_CONTEXT_NOT_SUPPORTED", str(error)))
+                return
+            except RuntimeContextMismatchError as error:
+                scope.close()
+                self._send_json(422, {
+                    **_error_body("CHAT_CONTEXT_MISMATCH", str(error)),
+                    "requested_context_size": error.requested, "effective_context_size": error.effective,
+                })
+                return
+            except RuntimeContextVerificationError as error:
+                scope.close()
+                self._send_json(422, _error_body("CHAT_CONTEXT_UNVERIFIED", str(error)))
+                return
+            except RuntimeResourceError as error:
+                scope.close()
+                self._send_json(503, _error_body("CHAT_CONTEXT_RESOURCES_UNAVAILABLE", str(error)))
+                return
+            except (ExecutePreparationError, ValueError) as error:
+                scope.close()
+                self._send_json(422, _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, str(error)))
+                return
+            except (RuntimeObservationError, OSError) as error:
+                scope.close()
+                self.log_error("Observed GGUF chat startup failed: %r", error)
+                code = "CHAT_VULKAN_LOAD_FAILED" if vulkan is not None else ERROR_CODE_EXECUTION_FAILED
+                self._send_json(503, _error_body(code, "Observed GGUF chat failed to start"))
+                return
+            except BaseException:
+                scope.close()
+                raise
+            self._register_chat_session(
+                ChatSessionOpened(session, resolved.model.model_id), mode=_OBSERVED_CHAT_MODE,
+                device=request.device if vulkan is not None or request.initial_turns is not None else None,
+                restored_turn_count=len(request.initial_turns) if request.initial_turns is not None else None,
+                device_fingerprint=request.device_fingerprint, execution_evidence=execution_evidence,
+            )
+
+        def _open_openvino_chat(self, request: ChatSessionRequestDTO) -> None:
+            compatibility = evaluate_openvino_compatibility(
+                request.model_id,
+                device=request.device,
+                model_store=store,
+                artifact_id=request.artifact_id,
+                content_id=request.content_id,
+            )
+            identity = compatibility.identity
+            if not identity.artifact_id:
+                detail = compatibility.blocking_outcome or "OpenVINO artifact unavailable"
+                not_found = detail.startswith(_MODEL_NOT_FOUND_PREFIX)
+                code = ERROR_CODE_MODEL_NOT_FOUND if not_found else ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE
+                self._send_json(404 if not_found else 422, _error_body(code, detail))
+                return
+            if request.quantization is not None and request.quantization != compatibility.artifact.quantization:
+                self._send_json(422, _error_body(
+                    ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE,
+                    "OpenVINO artifact does not match the requested quantization",
+                ))
+                return
+            decision = decide_openvino(compatibility)
+            if decision.verdict != "allow":
+                self._send_json(403, _error_body(
+                    ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE,
+                    "OpenVINO chat denied by admission policy",
+                    admission=decision.verdict,
+                ))
+                return
+            admission = apply_openvino_policy_to_admission(compatibility)
+            try:
+                opened = open_chat_session(
+                    request.model_id,
+                    filename=request.filename,
+                    artifact_id=request.artifact_id,
+                    content_id=request.content_id,
+                    device=request.device,
+                    dependencies=ChatDependencies(model_store=store),
+                    openvino_identity=identity,
+                    openvino_admission=admission,
+                    openvino_initial_turns=request.initial_turns or (),
+                )
+            except ExecuteAdmissionDeniedError as error:
+                self.log_error("OpenVINO chat admission failed: %r", error)
+                self._send_json(403, _error_body(
+                    ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE, "OpenVINO chat denied",
+                ))
+                return
+            except RunPreparationFailedError as error:
+                self.log_error("OpenVINO chat preparation failed: %r", error)
+                self._send_json(422, _error_body(
+                    ERROR_CODE_EXECUTION_PREPARATION_FAILED, "OpenVINO chat preparation failed",
+                ))
+                return
+            except ChatLaunchFailedError as error:
+                self.log_error("OpenVINO chat launch failed: %r", error)
+                self._send_json(503, _error_body(
+                    ERROR_CODE_EXECUTION_FAILED, "chat runtime failed to start",
+                ))
+                return
+            self._register_chat_session(
+                opened, mode=_OPENVINO_CHAT_MODE, device=request.device,
+                restored_turn_count=len(request.initial_turns) if request.initial_turns is not None else None,
             )
 
         def _handle_chat_create(self) -> None:
@@ -1258,7 +2375,8 @@ def _make_handler(
             media_type = content_type.split(";")[0].strip().lower()
             if media_type != "application/json":
                 self._send_json(
-                    400, {"error": "Content-Type must be application/json"}
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "Content-Type must be application/json"),
                 )
                 return
             payload = self._read_json_body()
@@ -1266,19 +2384,26 @@ def _make_handler(
                 return
             try:
                 request = parse_chat_session_request(payload)
+            except _InitialHistoryError as error:
+                self._send_json(400, _error_body("CHAT_INVALID_HISTORY", str(error)))
+                return
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             if sessions.is_closing():
                 # Block 3.3: a create request that arrives after shutdown has
                 # started is answered deterministically instead of launching a
                 # session that would race the registry drain.
                 self._send_json(
-                    503, {"error": "server is shutting down"})
+                    503, _error_body(ERROR_CODE_EXECUTION_FAILED, "server is shutting down")
+                )
                 return
             if sessions.is_full():
                 self._send_json(
-                    409, {"error": "maximum chat sessions reached"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "maximum chat sessions reached"),
                 )
                 return
             # B9.51 section 5.4: session open takes the SAME lock as /v1/run,
@@ -1289,34 +2414,213 @@ def _make_handler(
             # separate turn_lock.
             if not run_lock.acquire(blocking=False):
                 self._send_json(
-                    409, {"error": "another execution is already running"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "another execution is already running"),
                 )
                 return
             try:
-                admission = self._admit_or_respond(request.model_id, request)
-                if admission is None:
+                if request.mode == _OBSERVED_CHAT_MODE:
+                    self._open_observed_chat(request)
                     return
+                if request.mode == _OPENVINO_CHAT_MODE:
+                    self._open_openvino_chat(request)
+                    return
+                try:
+                    resolved = ModelArtifactResolver(
+                        store, models=catalog
+                    ).resolve(
+                        request.model_id,
+                        quantization=request.quantization,
+                        filename=request.filename,
+                        artifact_id=request.artifact_id,
+                        content_id=request.content_id,
+                    )
+                except ModelArtifactResolutionError as error:
+                    message = str(error)
+                    status = (
+                        404
+                        if message.startswith("Model not found in the local catalog:")
+                        else 422
+                    )
+                    if message.startswith("Model not found in the local catalog:"):
+                        err_code = ERROR_CODE_MODEL_NOT_FOUND
+                    else:
+                        err_code = ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE
+                    self._send_json(
+                        status, _error_body(err_code, message)
+                    )
+                    return
+
+                artifact_format = (resolved.artifact.format or "").strip().lower()
+                artifact_backend = getattr(resolved.artifact, "backend", None)
+                is_gguf = artifact_backend == "gguf" or (
+                    artifact_backend is None and artifact_format == "gguf"
+                )
+                prepared = None
+                if is_gguf:
+                    dependencies = compose_execute_model_dependencies(
+                        model_store=store
+                    )
+                    if chat_dependencies is not None:
+                        overrides: dict[str, Any] = {}
+                        if chat_dependencies.models is not None:
+                            overrides["models"] = chat_dependencies.models
+                        if chat_dependencies.capability is not None:
+                            capability = chat_dependencies.capability
+                            overrides["capability_provider"] = lambda: capability
+                        dependencies = replace(dependencies, **overrides)
+                    try:
+                        prepared = prepare_execute_evaluation(
+                            request.model_id,
+                            quantization=request.quantization,
+                            filename=request.filename,
+                            backend_preference=(
+                                "CPU" if request.device == "CPU" else None
+                            ),
+                            dependencies=dependencies,
+                            resolved_model_artifact=resolved,
+                        )
+                    except ExecutionDestinationError as error:
+                        status = (
+                            404
+                            if error.code
+                            == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value
+                            else 422
+                        )
+                        if error.code == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value:
+                            err_code = ERROR_CODE_MODEL_NOT_FOUND
+                        else:
+                            err_code = ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE
+                        self._send_json(
+                            status, _error_body(err_code, error.message)
+                        )
+                        return
+                    except ExecuteAdmissionDeniedError as error:
+                        # Structured classification of the admission denial
+                        # using the capability carried by the exception.
+                        capability = getattr(error, "capability", None)
+                        availability = (
+                            getattr(capability, "availability", None)
+                            if capability is not None
+                            else None
+                        )
+                        if availability is RuntimeAvailability.NOT_FOUND:
+                            err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                            admission = getattr(error, "admission", None)
+                            self._send_json(
+                                403, _admission_denied_body(admission, error_code=err_code)
+                            )
+                            return None
+                        if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                            err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                            admission = getattr(error, "admission", None)
+                            self._send_json(
+                                403, _admission_denied_body(admission, error_code=err_code)
+                            )
+                            return None
+                        self._send_json(
+                            422,
+                            _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                        )
+                        return None
+                    except ExecutePreparationError as error:
+                        self._send_json(
+                            422,
+                            _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                        )
+                        return
+                    except Exception as error:
+                        self.log_error(
+                            "chat compatibility evaluation failed for %s: %r",
+                            request.model_id,
+                            error,
+                        )
+                        self._send_json(500, _evaluation_failed_body())
+                        return
+                    evaluation = prepared.evaluation
+                    if (
+                        getattr(evaluation, "status", "") == "blocked"
+                        and str(
+                            getattr(evaluation, "blocking_outcome", "") or ""
+                        ).startswith(_MODEL_NOT_FOUND_PREFIX)
+                    ):
+                        self._send_json(
+                            404,
+                            _error_body(ERROR_CODE_MODEL_NOT_FOUND, evaluation.blocking_outcome),
+                        )
+                        return
+                    try:
+                        _check_admission(prepared.admission)
+                    except ExecuteAdmissionDeniedError as error:
+                        # Classify using the evaluation's capability when
+                        # available, matching the same classification used for
+                        # exceptions raised from prepare_execute_evaluation.
+                        capability = getattr(prepared.evaluation, "capability", None)
+                        availability = (
+                            getattr(capability, "availability", None)
+                            if capability is not None
+                            else None
+                        )
+                        if availability is RuntimeAvailability.NOT_FOUND:
+                            err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                            self._send_json(
+                                403, _admission_denied_body(prepared.admission, error_code=err_code)
+                            )
+                            return None
+                        if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                            err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                            self._send_json(
+                                403, _admission_denied_body(prepared.admission, error_code=err_code)
+                            )
+                            return None
+                        self._send_json(
+                            403, _admission_denied_body(prepared.admission)
+                        )
+                        return None
+                else:
+                    admission = self._admit_or_respond(request.model_id, request)
+                    if admission is None:
+                        return
                 try:
                     opened = open_chat_session(
                         request.model_id,
                         quantization=request.quantization,
                         filename=request.filename,
+                        artifact_id=request.artifact_id,
+                        content_id=request.content_id,
                         dependencies=chat_dependencies,
-                        # B9.78: forward the admission this handler already
-                        # minted and checked. No second evaluation, no second
-                        # to_admission, no second capability detection.
-                        admission=admission,
+                        admission=(None if prepared is not None else admission),
                         device=request.device,
+                        prepared_evaluation=prepared,
+                        resolved_model_artifact=(resolved if prepared is None else None),
                     )
                 except ModelNotFoundError as error:
-                    self._send_json(404, {"error": str(error)})
+                    self._send_json(
+                        404, _error_body(ERROR_CODE_MODEL_NOT_FOUND, str(error))
+                    )
+                    return
+                except ExecuteAdmissionDeniedError:
+                    if prepared is not None:
+                        self._send_json(
+                            403, _admission_denied_body(prepared.admission)
+                        )
+                    else:
+                        self._send_json(
+                            403,
+                            _error_body(ERROR_CODE_ADMISSION_NOT_EVALUATED, "execution denied"),
+                        )
                     return
                 except RunPreparationFailedError as error:
-                    self._send_json(422, {"error": str(error)})
+                    self._send_json(
+                        422,
+                        _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, str(error)),
+                    )
                     return
                 except ChatLaunchFailedError as error:
                     self.log_error("chat session launch failed: %r", error)
-                    self._send_json(503, {"error": "chat runtime failed to start"})
+                    self._send_json(
+                        503, _error_body(ERROR_CODE_EXECUTION_FAILED, "chat runtime failed to start")
+                    )
                     return
                 except (BrokenPipeError, ConnectionResetError):
                     return
@@ -1326,20 +2630,28 @@ def _make_handler(
                     )
                     try:
                         self._send_json(
-                            500, {"error": "internal server error"}
+                            500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
                         )
                     except OSError:
                         pass
                     return
             finally:
                 run_lock.release()
+            self._register_chat_session(opened)
+
+        def _register_chat_session(
+            self, opened: ChatSessionOpened, *, mode: str | None = None, device: str | None = None,
+            restored_turn_count: int | None = None, device_fingerprint: str | None = None,
+            execution_evidence: dict[str, object] | None = None,
+        ) -> None:
             # Register only after a successful launch; never a partial entry.
             session_id = str(uuid.uuid4())
             try:
                 sessions.register(
                     session_id,
                     _ChatSessionEntry(
-                        session=opened.session, model_id=opened.model_id
+                        session=opened.session, model_id=opened.model_id, mode=mode, device=device,
+                        execution_evidence=execution_evidence,
                     ),
                 )
             except _ChatSessionLimitReached:
@@ -1347,7 +2659,10 @@ def _make_handler(
                     opened.session.close()
                 except Exception:
                     pass
-                self._send_json(409, {"error": "maximum chat sessions reached"})
+                self._send_json(
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "maximum chat sessions reached"),
+                )
                 return
             except _ChatRegistryClosing:
                 # Block 3.3: shutdown drained the registry between the launch
@@ -1360,14 +2675,39 @@ def _make_handler(
                     pass
                 self.log_error(
                     "chat session creation raced shutdown; session discarded")
-                self._send_json(503, {"error": "server is shutting down"})
+                self._send_json(
+                    503, _error_body(ERROR_CODE_EXECUTION_FAILED, "server is shutting down")
+                )
                 return
             dto = ChatSessionResponseDTO(
                 session_id=session_id,
                 model_id=opened.model_id,
-                status=_public_chat_status(opened.session),
+                status=_public_chat_status(opened.session), mode=mode, device=device,
+                generation_limits=_chat_generation_limits(opened.session),
+                context_size=opened.session.context_size if mode == _OBSERVED_CHAT_MODE else None,
+                openvino_identity=opened.session.identity if mode == _OPENVINO_CHAT_MODE else None,
+                openvino_cancel_supported=(
+                    mode == _OPENVINO_CHAT_MODE and device == "CPU"
+                    and getattr(opened.session, "cancel_supported", False)
+                ),
+                restored_turn_count=restored_turn_count, device_fingerprint=device_fingerprint,
+                execution_evidence=execution_evidence,
             )
-            self._send_json(201, dto.to_create_json())
+            try:
+                self._send_json(201, dto.to_create_json())
+            except (BrokenPipeError, ConnectionResetError):
+                if mode in (_OBSERVED_CHAT_MODE, _OPENVINO_CHAT_MODE):
+                    try:
+                        entry = sessions.claim_for_removal(session_id)
+                    except (_ChatSessionNotFound, _ChatSessionBusy):
+                        return
+                    try:
+                        entry.session.close()
+                        if mode == _OBSERVED_CHAT_MODE:
+                            sessions.finish_observed_removal(session_id, entry)
+                    finally:
+                        sessions.end_turn(entry)
+                raise
 
         def _handle_chat_delete(self, raw_id: str) -> None:
             """``DELETE /v1/chat/sessions/{id}`` contract (Blocks 3.1 + 3.2).
@@ -1397,30 +2737,90 @@ def _make_handler(
             try:
                 session_id = parse_session_id(raw_id)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             try:
                 entry = sessions.claim_for_removal(session_id)
             except _ChatSessionNotFound:
-                self._send_json(404, {"error": "chat session not found"})
+                self._send_json(
+                    404,
+                    _error_body(ERROR_CODE_CHAT_SESSION_NOT_FOUND, "chat session not found"),
+                )
                 return
             except _ChatSessionBusy:
                 self._send_json(
-                    409, {"error": "chat session is already processing a turn"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "chat session is already processing a turn"),
                 )
                 return
             try:
                 try:
                     entry.session.close()
+                    if entry.mode == _OBSERVED_CHAT_MODE:
+                        sessions.finish_observed_removal(session_id, entry)
                 except Exception as error:
                     self.log_error("chat session close failed: %r", error)
-                    self._send_json(500, {"error": "internal server error"})
+                    if entry.mode == _OBSERVED_CHAT_MODE:
+                        self._send_json(503, _error_body("CHAT_CANCEL_UNCONFIRMED", "Owned runtime shutdown was not confirmed"))
+                    else:
+                        self._send_json(500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error"))
                     return
             finally:
                 # Always release the slot: no lock may survive the request.
                 sessions.end_turn(entry)
             self.send_response(204)
             self.end_headers()
+
+        def _handle_chat_cancel(self, raw_id: str) -> None:
+            try:
+                session_id = parse_session_id(raw_id)
+            except ValueError as error:
+                self._send_json(400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error)))
+                return
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                self._send_json(400, _error_body(ERROR_CODE_REQUEST_INVALID, "Content-Type must be application/json"))
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            try:
+                if not isinstance(body, dict) or body.keys() != {"operation_id"}:
+                    raise ValueError("cancellation requires only operation_id")
+                operation_id = _parse_chat_operation(body["operation_id"])
+            except ValueError as error:
+                self._send_json(400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error)))
+                return
+            entry = sessions.get(session_id)
+            if entry is None:
+                self._send_json(404, _error_body(ERROR_CODE_CHAT_SESSION_NOT_FOUND, "chat session not found"))
+                return
+            openvino = entry.openvino_cancel_supported
+            if entry.mode != _OBSERVED_CHAT_MODE and not openvino:
+                self._send_json(422, _error_body("CHAT_CANCEL_UNSUPPORTED", "This session does not support cancellation"))
+                return
+            try:
+                result = entry.session.request_cancel(operation_id)
+            except (ChatSessionError, RuntimeObservationError, OSError) as error:
+                self.log_error("Chat cancellation unconfirmed operation=%s: %r", operation_id, error)
+                self._send_json(503, _error_body(
+                    "CHAT_CANCEL_UNCONFIRMED", "Cancellation was not confirmed" if openvino
+                    else "Owned runtime shutdown was not confirmed",
+                    session_status=_public_chat_status(entry.session),
+                ))
+                return
+            if result in ("not_active", "not_started"):
+                self._send_json(409, _error_body(
+                    "CHAT_OPERATION_NOT_ACTIVE", "The indicated operation is not active", operation_status=result,
+                ))
+                return
+            self.log_message("Chat cancel operation=%s mode=%s status=%s", operation_id, entry.mode, result)
+            self._send_json(200 if result == "cancelled" else 202, {
+                "operation_id": operation_id,
+                "status": result,
+                "session_status": ("ready" if openvino else "closed") if result == "cancelled" else "canceling",
+            })
 
         def _handle_chat_turn(self, raw_id: str) -> None:
             """Validate ``POST /v1/chat/sessions/{id}/turns`` and run one turn.
@@ -1432,16 +2832,20 @@ def _make_handler(
             for the same session is rejected immediately with 409 while other
             sessions keep running.
             """
+            started = time.monotonic()
             try:
                 session_id = parse_session_id(raw_id)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             content_type = self.headers.get("Content-Type", "")
             media_type = content_type.split(";")[0].strip().lower()
             if media_type != "application/json":
                 self._send_json(
-                    400, {"error": "Content-Type must be application/json"}
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "Content-Type must be application/json"),
                 )
                 return
             payload = self._read_json_body()
@@ -1450,24 +2854,66 @@ def _make_handler(
             try:
                 request = parse_chat_turn_request(payload)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             try:
                 entry = sessions.begin_turn(session_id)
+            except _ChatRegistryClosing:
+                self._send_json(503, _error_body(ERROR_CODE_EXECUTION_FAILED, "server is shutting down"))
+                return
             except _ChatSessionNotFound:
-                self._send_json(404, {"error": "chat session not found"})
+                self._send_json(
+                    404,
+                    _error_body(ERROR_CODE_CHAT_SESSION_NOT_FOUND, "chat session not found"),
+                )
                 return
             except _ChatSessionBusy:
                 self._send_json(
-                    409, {"error": "chat session is already processing a turn"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "chat session is already processing a turn"),
                 )
                 return
             try:
                 try:
-                    turn = entry.session.send(request.prompt)
+                    if entry.mode == _OBSERVED_CHAT_MODE:
+                        turn = entry.session.send(
+                            request.prompt, operation_id=request.operation_id, max_tokens=request.max_tokens,
+                        )
+                    elif entry.mode == _OPENVINO_CHAT_MODE:
+                        if request.operation_id is not None and not entry.openvino_cancel_supported:
+                            self._send_json(400, _error_body(
+                                ERROR_CODE_REQUEST_INVALID, "This session does not support operation_id",
+                            ))
+                            return
+                        turn = entry.session.send(
+                            request.prompt, max_tokens=request.max_tokens,
+                            **({"operation_id": request.operation_id} if request.operation_id is not None else {}),
+                        )
+                    else:
+                        if request.operation_id is not None or request.max_tokens is not None:
+                            self._send_json(400, _error_body(ERROR_CODE_REQUEST_INVALID, "Turn controls require an observed GGUF session"))
+                            return
+                        turn = entry.session.send(request.prompt)
                     # Count only completed generations, read from the
                     # session's own turn log (no parallel API counter).
                     turn_count = _session_turn_count(entry.session)
+                except OpenVINOChatTurnCancelled:
+                    self._send_json(409, _error_body(
+                        "CHAT_TURN_INTERRUPTED", "OpenVINO generation cancelled", operation_id=request.operation_id,
+                        session_id=session_id, session_status="ready", turn_count=_session_turn_count(entry.session),
+                    ))
+                    return
+                except ChatTurnInterrupted as error:
+                    self._send_json(409, _error_body("CHAT_TURN_INTERRUPTED", str(error)))
+                    return
+                except ChatTokenLimitError as error:
+                    self._send_json(400, _error_body("CHAT_INVALID_TOKEN_LIMIT", str(error)))
+                    return
+                except ChatSessionConfigError as error:
+                    self._send_json(409, _error_body("CHAT_OPERATION_NOT_ACTIVE", str(error)))
+                    return
                 except ChatSessionClosedError:
                     # Block 3.4: the message must match the session's
                     # observable state (GET reports ``status``), without
@@ -1476,17 +2922,39 @@ def _make_handler(
                     # exception text itself is never echoed to the client.
                     if getattr(entry.session.state, "value", None) == "failed":
                         self._send_json(
-                            409, {"error": "chat session has failed"})
+                            409, _error_body(ERROR_CODE_LOCK_BUSY, "chat session has failed")
+                        )
                     else:
                         self._send_json(
-                            409, {"error": "chat session is closed"})
+                            409, _error_body(ERROR_CODE_LOCK_BUSY, "chat session is closed")
+                        )
                     return
-                except ChatSessionError as error:
+                except ChatContextLimitError as error:
+                    self._send_json(422, _error_body("CHAT_CONTEXT_EXCEEDED", str(error)))
+                    return
+                except ExecuteAdmissionDeniedError as error:
+                    if error.admission is None:
+                        self._send_json(403, _error_body(ERROR_CODE_ADMISSION_NOT_EVALUATED, "execution denied"))
+                    else:
+                        self._send_json(403, _admission_denied_body(error.admission))
+                    return
+                except OpenVINOChatAuthorizationError as error:
+                    self.log_error("OpenVINO chat turn authorization failed: %r", error)
+                    self._send_json(403, _error_body(
+                        ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE, "OpenVINO chat turn is no longer authorized",
+                    ))
+                    return
+                except (ExecutePreparationError, AdmissionDeniedError, ModelArtifactResolutionError) as error:
+                    self.log_error("Observed GGUF turn authorization failed: %r", error)
+                    self._send_json(403, _error_body("CHAT_OBSERVED_AUTHORIZATION_FAILED", "Observed GGUF turn is no longer authorized"))
+                    return
+                except (ChatSessionError, RuntimeObservationError, OSError, ValueError, http.client.HTTPException) as error:
                     # Includes ChatProcessError: the runtime died or the turn
                     # timed out. Details stay in the server log.
                     self.log_error("chat turn failed: %r", error)
                     self._send_json(
-                        503, {"error": "chat runtime failed to generate a response"}
+                        503,
+                        _error_body(ERROR_CODE_EXECUTION_FAILED, "chat runtime failed to generate a response"),
                     )
                     return
                 except (BrokenPipeError, ConnectionResetError):
@@ -1501,7 +2969,9 @@ def _make_handler(
                         "internal error handling %s: %r", self.path, error
                     )
                     try:
-                        self._send_json(500, {"error": "internal server error"})
+                        self._send_json(
+                            500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                        )
                     except OSError:
                         pass
                     return
@@ -1513,7 +2983,19 @@ def _make_handler(
                 response=turn.assistant,
                 turn_count=turn_count,
             )
-            self._send_json(200, dto.to_dict())
+            response = dto.to_dict()
+            if request.operation_id:
+                response["operation_id"] = request.operation_id
+            if entry.mode == _OBSERVED_CHAT_MODE and turn.metrics is not None:
+                response["runtime_metrics"] = _runtime_metrics_projection(turn.metrics)
+                if entry.device is not None:
+                    # Keep the original field for Vulkan and restored sessions.
+                    response["generated_tokens"] = turn.metrics.generated_tokens
+            elif entry.mode == _OPENVINO_CHAT_MODE and entry.device == "CPU" and turn.metrics is not None:
+                response["runtime_metrics"] = _runtime_metrics_projection(
+                    replace(turn.metrics, request_time_seconds=time.monotonic() - started)
+                )
+            self._send_json(200, response)
 
         def do_POST(self) -> None:  # noqa: N802 (http.server naming)
             try:
@@ -1530,6 +3012,9 @@ def _make_handler(
                     if len(parts) == 2 and parts[1] == "turns":
                         self._handle_chat_turn(parts[0])
                         return
+                    if len(parts) == 2 and parts[1] == "cancel":
+                        self._handle_chat_cancel(parts[0])
+                        return
                 # POST is only defined for /v1/run, chat session creation and
                 if path == "/v1/openvino/infer":
                     self._handle_openvino_infer()
@@ -1543,37 +3028,69 @@ def _make_handler(
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
 
         def _handle_openvino_infer(self) -> None:
             from pathlib import Path
-            from castlearq.openvino_inference import (
-                OpenVINOInferenceService, MissingDependencyError, InvalidArtifactError,
-                PipelineInitError, GenerationError,
-            )
             body = self._read_json_body()
             if body is None:
                 return
             if not isinstance(body, dict):
-                self._send_json(400, {"error": "request body must be an object"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "request body must be an object")
+                )
                 return
             model_id = body.get("model_id")
             prompt = body.get("prompt")
             device = body.get("device", "CPU")
             max_tokens = body.get("max_tokens", 512)
+            artifact_id = body.get("artifact_id")
+            content_id = body.get("content_id")
+            if artifact_id is not None and (
+                not isinstance(artifact_id, str) or not artifact_id.strip()
+            ):
+                self._send_json(
+                    400,
+                    _error_body(
+                        ERROR_CODE_REQUEST_INVALID,
+                        "artifact_id must be a non-empty string",
+                    ),
+                )
+                return
+            if content_id is not None and (
+                not isinstance(content_id, str) or not content_id.strip()
+            ):
+                self._send_json(
+                    400,
+                    _error_body(
+                        ERROR_CODE_REQUEST_INVALID,
+                        "content_id must be a non-empty string",
+                    ),
+                )
+                return
             if not isinstance(model_id, str) or not model_id.strip():
-                self._send_json(400, {"error": "model_id is required"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "model_id is required")
+                )
                 return
             if not isinstance(prompt, str) or not prompt.strip():
-                self._send_json(400, {"error": "prompt is required"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "prompt is required")
+                )
                 return
             if device not in ("CPU", "GPU"):
-                self._send_json(400, {"error": "device must be CPU or GPU"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "device must be CPU or GPU")
+                )
                 return
             if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0 or max_tokens > 2048:
-                self._send_json(400, {"error": "max_tokens must be a positive integer <= 2048"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "max_tokens must be a positive integer <= 2048")
+                )
                 return
             manifest_path = None
             root = getattr(store, "root", None)
@@ -1584,51 +3101,192 @@ def _make_handler(
                     except Exception:
                         continue
                     art = getattr(stored, "artifact", stored)
-                    if getattr(art, "model_id", None) == model_id:
-                        manifest_path = mp
-                        break
+                    if getattr(art, "model_id", None) != model_id:
+                        continue
+                    if artifact_id is not None and getattr(art, "artifact_id", None) != artifact_id:
+                        continue
+                    if content_id is not None and getattr(art, "content_id", None) != content_id:
+                        continue
+                    manifest_path = mp
+                    break
             if manifest_path is None:
-                self._send_json(404, {"error": "model not found"})
+                self._send_json(
+                    404, _error_body(ERROR_CODE_MODEL_NOT_FOUND, "model not found")
+                )
                 return
-            service = self.server._openvino_service
-            if service is None:
-                with self.server._openvino_lock:
-                    service = self.server._openvino_service
+
+            # Concurrency: serialize OpenVINO inference with other executions,
+            # reusing the same run_lock as ``/v1/run``.
+            if not run_lock.acquire(blocking=False):
+                self._send_json(
+                    409, _error_body(ERROR_CODE_LOCK_BUSY, "another execution is already running")
+                )
+                return
+
+            try:
+                # 4. Resolve the OpenVINO artifact from the ModelStore.
+                try:
+                    identity, artifact, resolved_manifest_path = (
+                        resolve_openvino_artifact(
+                            model_id, store,
+                            artifact_id=artifact_id,
+                            content_id=content_id,
+                        )
+                    )
+                except OpenVINOResolutionError as error:
+                    status = 404 if "not found" in str(error).lower() else 503
+                    self._send_json(
+                        status,
+                        _error_body(ERROR_CODE_EXECUTION_FAILED, str(error)),
+                    )
+                    return
+
+                # 5. Evaluate OpenVINO compatibility.
+                compatibility_result = evaluate_openvino_compatibility(
+                    model_id,
+                    device=device,
+                    model_store=store,
+                    artifact_id=artifact_id,
+                    content_id=content_id,
+                )
+
+                # Decide before issuing a seal.
+                decision = decide_openvino(compatibility_result)
+
+                # 7. Reject deny or escalate verdicts (fail-closed).
+                if decision.verdict != "allow":
+                    if decision.verdict == "deny":
+                        self._send_json(
+                            403,
+                            _error_body(
+                                ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE,
+                                "OpenVINO inference denied by admission policy",
+                                admission=decision.verdict,
+                            ),
+                        )
+                    else:  # escalate
+                        self._send_json(
+                            503,
+                            _error_body(
+                                ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE,
+                                "OpenVINO inference escalated by admission policy",
+                                admission=decision.verdict,
+                            ),
+                        )
+                    return
+
+                admission = apply_openvino_policy_to_admission(compatibility_result)
+
+                # 8. Prepare execution (re-validates identity; TOCTOU mitigation).
+                try:
+                    preparation = prepare_openvino_execution(
+                        admission,
+                        identity,
+                        device,
+                        store,
+                    )
+                except AdmissionDeniedError:
+                    self._send_json(403, _error_body(
+                        ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE, "OpenVINO execution denied",
+                    ))
+                    return
+                except OpenVINOPreparationError as error:
+                    self._send_json(
+                        422,
+                        _error_body(
+                            ERROR_CODE_EXECUTION_PREPARATION_FAILED,
+                            str(error),
+                        ),
+                    )
+                    return
+
+                # 9. Obtain the shared OpenVINO inference service (lazy init).
+                server = self.server
+                with server._openvino_lock:
+                    service = server._openvino_service
                     if service is None:
                         service = OpenVINOInferenceService(store)
-                        self.server._openvino_service = service
-            try:
-                result = service.generate(manifest_path, prompt, device=device, max_new_tokens=max_tokens)
-            except MissingDependencyError as exc:
-                self._send_json(503, {"error": str(exc)})
-                return
-            except InvalidArtifactError as exc:
-                self._send_json(422, {"error": str(exc)})
-                return
-            except PipelineInitError as exc:
-                self._send_json(500, {"error": str(exc)})
-                return
-            except GenerationError as exc:
-                self._send_json(500, {"error": str(exc)})
-                return
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            self._send_json(200, {
-                "text": result.text,
-                "model_id": model_id,
-                "requested_device": device,
-                "device": device,
-                "initialization_status": getattr(result, "initialization_status", "ok"),
-                "effective_device": getattr(result, "effective_device", "unknown"),
-                "finish_reason": getattr(result, "finish_reason", None),
-                "physical_telemetry": getattr(result, "physical_telemetry", None),
-            })
+                        server._openvino_service = service
+
+                # 10. Invoke the inference service.
+                try:
+                    generation_result = service.generate(
+                        admission,
+                        preparation.identity,
+                        preparation.manifest_path,
+                        prompt,
+                        device=device,
+                        max_new_tokens=max_tokens,
+                        model_store=store,
+                    )
+                except AdmissionDeniedError as error:
+                    self._send_json(
+                        403,
+                        _error_body(
+                            ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE,
+                            str(error),
+                        ),
+                    )
+                    return
+                except (
+                    MissingDependencyError,
+                    PipelineInitError,
+                ) as error:
+                    self._send_json(
+                        503,
+                        _error_body(ERROR_CODE_EXECUTION_FAILED, str(error)),
+                    )
+                    return
+                except GenerationError as error:
+                    self._send_json(
+                        500,
+                        _error_body(ERROR_CODE_EXECUTION_FAILED, str(error)),
+                    )
+                    return
+                except InvalidArtifactError as error:
+                    self._send_json(
+                        422,
+                        _error_body(
+                            ERROR_CODE_EXECUTION_PREPARATION_FAILED,
+                            str(error),
+                        ),
+                    )
+                    return
+                except OpenVINOInferenceError as error:
+                    self._send_json(
+                        500,
+                        _error_body(ERROR_CODE_EXECUTION_FAILED, str(error)),
+                    )
+                    return
+
+                # 11. Build the HTTP response.
+                self._send_json(
+                    200,
+                    {
+                        "error_code": "OK",
+                        "model_id": model_id,
+                        "text": generation_result.text,
+                        "device": generation_result.device,
+                        "requested_device": generation_result.requested_device,
+                        "effective_device": generation_result.effective_device,
+                        "available_devices": list(
+                            generation_result.available_devices
+                        )
+                        if generation_result.available_devices
+                        else None,
+                        "initialization_status": generation_result.initialization_status,
+                        "finish_reason": generation_result.finish_reason,
+                    },
+                )
+            finally:
+                run_lock.release()
 
 
         def _method_not_allowed(self) -> None:
             self._send_json(
-                405, {"error": "method not allowed"}, allow="GET, POST"
+                405,
+                _error_body(ERROR_CODE_REQUEST_INVALID, "method not allowed"),
+                allow="GET, POST",
             )
 
         def do_DELETE(self) -> None:  # noqa: N802 (http.server naming)
@@ -1637,7 +3295,9 @@ def _make_handler(
                 if path.startswith("/v1/chat/sessions/"):
                     remainder = path[len("/v1/chat/sessions/"):]
                     if not remainder or "/" in remainder:
-                        self._send_json(404, {"error": "not found"})
+                        self._send_json(
+                            404, _error_body(ERROR_CODE_ROUTE_NOT_FOUND, "not found")
+                        )
                         return
                     self._handle_chat_delete(remainder)
                     return
@@ -1647,7 +3307,9 @@ def _make_handler(
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
 
@@ -1683,13 +3345,12 @@ class _APIServer(ThreadingHTTPServer):
         self._openvino_lock = threading.Lock()
 
     def server_close(self) -> None:
-        # Strict shutdown order:
-        #   1. Close the listening socket and wait for every in-flight handler
-        #      (ThreadingMixIn.server_close with block_on_close=True).
-        #   2. Close the shared OpenVINO service (releases LLMPipeline +
-        #      GPU resources).
-        #   3. Close live chat sessions.
-        # A failure anywhere below must never prevent the remaining steps.
+        # Stop accepting chat work and release blocked turns before the
+        # socketserver join. Keep shared services and retained sessions alive
+        # until handlers can finish writing their terminal responses.
+        registry = self._chat_registry
+        if registry is not None:
+            registry.begin_shutdown()
         super().server_close()
         service = self._openvino_service
         if service is not None:
@@ -1698,10 +3359,11 @@ class _APIServer(ThreadingHTTPServer):
             except Exception as error:  # noqa: BLE001
                 _LOG.warning(
                     "server_close: OpenVINO service cleanup failed: %r", error)
-        registry = self._chat_registry
         if registry is not None:
             try:
                 registry.close_all()
+            except RuntimeObservationError:
+                raise
             except Exception as error:  # noqa: BLE001
                 _LOG.warning(
                     "server_close: chat registry cleanup failed: %r", error)
@@ -1734,6 +3396,8 @@ def build_server(
     model_store: ModelStore | None = None,
     chat_dependencies: ChatDependencies | None = None,
     chat_registry: _ChatSessionRegistry | None = None,
+    server_load_observer: LlamaServerLoadObserver | None = None,
+    observed_content_id: str | None = None,
 ) -> ThreadingHTTPServer:
     """Build the API server (not yet serving).
 
@@ -1748,6 +3412,10 @@ def build_server(
     never cached). Keeping an injection point for a pipeline this route no
     longer uses would be a misleading second way to configure execution.
     """
+    if observed_content_id is not None and server_load_observer is None:
+        raise APIConfigurationError("Observed content_id requires a llama-server observer")
+    if server_load_observer is not None and port == server_load_observer.capability.server_port:
+        raise APIConfigurationError("Core and the observed llama-server require different ports")
     resolved_host = _validate_loopback_host(host)
     specs = tuple(catalog) if catalog is not None else get_catalog()
     store = model_store if model_store is not None else ModelStore()
@@ -1755,7 +3423,7 @@ def build_server(
         chat_registry = _ChatSessionRegistry()
     handler = _make_handler(
         specs, store, get_version(), threading.Lock(),
-        chat_dependencies, chat_registry,
+        chat_dependencies, chat_registry, server_load_observer, observed_content_id,
     )
     return _APIServer((resolved_host, port), handler, chat_registry=chat_registry)
 
@@ -1767,18 +3435,37 @@ def serve(
     catalog: tuple[ModelSpec, ...] | None = None,
     model_store: ModelStore | None = None,
     chat_dependencies: ChatDependencies | None = None,
+    server_load_observer: LlamaServerLoadObserver | None = None,
+    observed_content_id: str | None = None,
 ) -> int:
     """Run the API server until interrupted. Returns a process exit code."""
     server = build_server(
         host, port, catalog=catalog, model_store=model_store,
         chat_dependencies=chat_dependencies,
+        server_load_observer=server_load_observer, observed_content_id=observed_content_id,
     )
     bound_host, bound_port = server.server_address[:2]
     print(f"CastleArq API listening on http://{bound_host}:{bound_port}")
+    previous = None
+    shutting_down = False
+
+    def stop_on_sigterm(signum, frame):
+        nonlocal shutting_down
+        if not shutting_down:
+            shutting_down = True
+            raise KeyboardInterrupt
+
+    if server_load_observer is not None and threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        shutting_down = True
+        try:
+            server.server_close()
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
     return 0

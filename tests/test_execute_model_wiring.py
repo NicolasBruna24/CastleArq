@@ -43,6 +43,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from castlearq import application_wiring as wiring
@@ -52,6 +53,8 @@ from castlearq.execution import (
     ExecutionErrorCode,
     ExecutionResult,
 )
+from castlearq.evaluate_compatibility import to_admission
+from tests.evaluation_fixtures import evaluated_result
 from castlearq.hardware import CPUInfo, GPUInfo, HardwareSnapshot, MemoryInfo
 from castlearq.model_catalog import get_catalog
 from castlearq.model_store import ModelStore
@@ -59,6 +62,11 @@ from castlearq.models import ArtifactSpec, ArtifactState, ModelSpec
 from castlearq.runner import LlamaCppRunner, ModelRunner
 from castlearq.runtimes import BackendStatus, PromptInputMode, RuntimeCapability
 from castlearq.selection import RuntimeBackendSelector
+
+
+def _valid_admission(artifact):
+    """Mint admission through the real policy path for this boundary test."""
+    return to_admission(evaluated_result(artifact.model_id, artifact=artifact))
 
 # Files allowed to name the Execute composition function. Every other file in
 # ``castlearq/`` must stay unaware of it: B9.22 established the composition
@@ -348,9 +356,11 @@ class ComposedFeedTests(unittest.TestCase):
             repository="owner/repository",
             filename="model.Q4_K_M.gguf",
             format="GGUF",
+            backend="gguf",
             quantization="Q4_K_M",
             size_bytes=len(self.content),
             sha256=hashlib.sha256(self.content).hexdigest(),
+            content_id=hashlib.sha256(self.content).hexdigest(),
             # B9.41: discovery default — the manifest never persists `state`;
             # the pipeline derives the local state from the filesystem.
             state=ArtifactState.NOT_DOWNLOADED,
@@ -359,7 +369,7 @@ class ComposedFeedTests(unittest.TestCase):
         self.artifact_path = manifest.parent / self.artifact.filename
         self.artifact_path.write_bytes(self.content)
 
-    def test_unknown_model_fails_closed_in_resolution(self):
+    def test_missing_admission_fails_closed_before_resolution(self):
         detection = _Detection()
         with mock.patch("subprocess.run") as run_process:
             deps = _compose(detection, store=self.store)
@@ -368,9 +378,7 @@ class ComposedFeedTests(unittest.TestCase):
                     "model-that-does-not-exist", "prompt", dependencies=deps
                 )
         run_process.assert_not_called()
-        self.assertIn(
-            "Model not found in the local catalog", str(caught.exception)
-        )
+        self.assertIn("no evaluation admission was supplied", str(caught.exception))
         self.assertEqual(caught.exception.warnings, ())
 
     def test_composed_dependencies_drive_the_real_pipeline(self):
@@ -414,9 +422,7 @@ class ComposedFeedTests(unittest.TestCase):
                     dependencies=deps,
                     # B9.78: admission is the mandatory gate on the composed
                     # pipeline, exactly as every production caller supplies it.
-                    admission=em.EvaluationAdmission(
-                        status="evaluated", verdict="compatible"
-                    ),
+                    admission=_valid_admission(self.artifact),
                 )
 
         # No process was spawned anywhere in the composed pipeline.

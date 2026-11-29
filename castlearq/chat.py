@@ -40,7 +40,20 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
-from .execution import ExecutableArtifact, ExecutionTarget, RuntimeMetrics
+from .execution import ExecutableArtifact, ExecutionTarget, RuntimeMetrics, RuntimeMetricSource
+from .execution_preparation import AdmissionDeniedError
+from .openvino_admission_linkage import OpenVINOAdmission
+from .openvino_inference import (
+    OpenVINOGenerationCancelled, OpenVINOInferenceError, OpenVINOInferenceService,
+)
+from .openvino_preparation import OpenVINOPreparationError
+from .openvino_resolution import OpenVINOArtifactIdentity
+from .runtime_artifact_observer import (
+    ChatMessages, OBSERVED_CHAT_DEFAULT_TOKENS,
+    RuntimeContextLimitError, RuntimeObservationError, VerifiedGGUFLoad,
+    observed_chat_generation_timing, observed_chat_output,
+    observed_chat_max_tokens,
+)
 from .runtime_metrics import parse_llama_human_output
 from .runtimes import RuntimeCapability
 
@@ -102,6 +115,158 @@ class ChatSession(ABC):
     @abstractmethod
     def close(self) -> None:
         """Shut down the session, safe and idempotent."""
+
+
+
+class ChatContextLimitError(ChatSessionError):
+    """The message or its conversation exceeds the context limit."""
+
+
+class ChatTurnInterrupted(ChatSessionError):
+    """The turn lost the race to a cancellation or shutdown."""
+
+
+class OpenVINOChatTurnCancelled(ChatTurnInterrupted):
+    """The runtime acknowledged cancellation; the confirmed history is intact."""
+
+
+class ChatTokenLimitError(ChatSessionConfigError):
+    """The requested generation budget exceeds the session's contract."""
+
+
+def observed_chat_messages(turns: tuple[ChatTurn, ...]) -> ChatMessages:
+    return tuple(
+        {"role": role, "content": text}
+        for turn in turns
+        for role, text in (("user", turn.user), ("assistant", turn.assistant))
+    )
+
+
+class ObservedLlamaServerChatSession(ChatSession):
+    """A bounded conversation on one owned and continuously verified server."""
+
+    max_tokens = OBSERVED_CHAT_DEFAULT_TOKENS
+    max_turns = 32
+    max_attempts = 256
+    max_message_bytes = 4096
+
+    def __init__(
+        self, authorize: Callable[[], VerifiedGGUFLoad], release: Callable[[], None], pid: int,
+        *, context_tokens: int | None = None, initial_turns: tuple[ChatTurn, ...] = (),
+        context_size: int | None = None,
+    ) -> None:
+        self._authorize = authorize
+        self._release = release
+        self.pid = pid
+        self.context_tokens = context_tokens
+        self.context_size = context_size
+        self.max_generation_tokens = observed_chat_max_tokens(context_tokens)
+        self._turns = list(initial_turns)
+        self._lock = threading.Lock()
+        self._release_lock = threading.Lock()
+        self._active_operation: str | None = None
+        self._cancelled_operation: str | None = None
+        self._used_operations: set[str] = set()
+        self.state = ChatSessionState.READY
+
+    @property
+    def turns(self) -> tuple[ChatTurn, ...]:
+        with self._lock:
+            return tuple(self._turns)
+
+    def send(self, prompt: str, *, operation_id: str | None = None, max_tokens: int | None = None) -> ChatTurn:
+        limit = self.max_tokens if max_tokens is None else max_tokens
+        if type(limit) is not int or not 1 <= limit <= self.max_generation_tokens:
+            raise ChatTokenLimitError(
+                f"max_tokens must be an integer between 1 and {self.max_generation_tokens} for this session"
+            )
+        with self._lock:
+            if self.state is not ChatSessionState.READY:
+                raise ChatSessionClosedError("Observed GGUF session is not ready")
+            if operation_id is not None:
+                if operation_id in self._used_operations:
+                    raise ChatSessionConfigError("The operation has already been used")
+                if len(self._used_operations) >= self.max_attempts:
+                    raise ChatContextLimitError("The session reached its operation limit")
+                self._used_operations.add(operation_id)
+            if len(self._turns) >= self.max_turns or len(prompt.encode("utf-8")) > self.max_message_bytes:
+                raise ChatContextLimitError("The conversation or message exceeds the context limit")
+            self._active_operation = operation_id
+            self.state = ChatSessionState.GENERATING
+        try:
+            receipt = self._authorize()
+            messages = observed_chat_messages(self.turns) + ({"role": "user", "content": prompt},)
+            payload = receipt.complete_chat_on_observed_server(messages, limit, 45.0)
+            output, count = observed_chat_output(payload)
+            if not isinstance(output, str) or not output.strip() or (type(count) is int and count > limit):
+                raise RuntimeObservationError("Observed llama-server returned an invalid chat response")
+            metrics = None
+            if type(count) is int and count > 0:
+                seconds, rate = observed_chat_generation_timing(payload, count, receipt.target.runtime_version)
+                metrics = RuntimeMetrics(
+                    generated_tokens=count, generation_time_seconds=seconds,
+                    generation_tokens_per_second=rate,
+                    source=RuntimeMetricSource.LLAMA_SERVER_JSON,
+                )
+            turn = ChatTurn(prompt, output, metrics=metrics)
+        except BaseException as error:
+            with self._lock:
+                if self.state is not ChatSessionState.GENERATING:
+                    raise ChatTurnInterrupted("The turn was interrupted") from error
+                self._active_operation = None
+                if isinstance(error, RuntimeContextLimitError):
+                    self.state = ChatSessionState.READY
+                    raise ChatContextLimitError(str(error)) from error
+                self.state = ChatSessionState.FAILED
+            self._release_runtime()
+            raise
+        with self._lock:
+            if self.state is not ChatSessionState.GENERATING:
+                raise ChatTurnInterrupted("The turn was interrupted")
+            self._turns.append(turn)
+            self._active_operation = None
+            self.state = ChatSessionState.READY
+        return turn
+
+    def request_cancel(self, operation_id: str) -> str:
+        """Reserve cancellation before stopping the server outside the state lock."""
+        with self._lock:
+            if operation_id == self._cancelled_operation:
+                if self.state is ChatSessionState.CANCELING:
+                    return "pending"
+                if self.state is ChatSessionState.CLOSED:
+                    return "cancelled"
+                raise ChatProcessError("Owned runtime shutdown was not confirmed")
+            if self.state is ChatSessionState.READY and operation_id not in self._used_operations:
+                return "not_started"
+            if self.state is not ChatSessionState.GENERATING or operation_id != self._active_operation:
+                return "not_active"
+            self._cancelled_operation = operation_id
+            self.state = ChatSessionState.CANCELING
+        self.close()
+        return "cancelled"
+
+    def cancel(self) -> None:
+        self.close()
+
+    def _release_runtime(self) -> None:
+        with self._release_lock:
+            self._release()
+
+    def close(self) -> None:
+        with self._lock:
+            if self.state is ChatSessionState.CLOSED:
+                return
+            self.state = ChatSessionState.CANCELING
+        try:
+            self._release_runtime()
+        except Exception:
+            with self._lock:
+                self.state = ChatSessionState.FAILED
+            raise
+        with self._lock:
+            self._active_operation = None
+            self.state = ChatSessionState.CLOSED
 
 
 def start_chat_session(
@@ -166,11 +331,24 @@ class LlamaCppChatSession(ChatSession):
         if not isinstance(target, ExecutionTarget):
             raise ChatLaunchError("chat session requires an ExecutionTarget")
 
-        device = capability.backend_argument(target.backend)
+        device = target.requested_device_argument or capability.backend_argument(
+            target.backend,
+            target.runtime_device.identifier if target.runtime_device is not None else None,
+        )
         if device is None:
             raise ChatLaunchError(
                 "backend %r is not supported by the runtime capability"
                 % target.backend
+            )
+        if (
+            device != capability.backend_argument(
+                target.backend,
+                target.runtime_device.identifier if target.runtime_device is not None else None,
+            )
+            or (target.runtime_device is not None and target.runtime_device.identifier != device)
+        ):
+            raise ChatLaunchError(
+                "selected device does not match the runtime capability"
             )
 
         self._capability = capability
@@ -193,6 +371,7 @@ class LlamaCppChatSession(ChatSession):
 
         self._state = ChatSessionState.STARTING
         self._state_lock = threading.Lock()
+        self._closing = False
         self._buf = bytearray()
         self._buf_cond = threading.Condition()
         self._err = bytearray()
@@ -298,7 +477,7 @@ class LlamaCppChatSession(ChatSession):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ChatSessionError("prompt must be a non-empty string")
         with self._state_lock:
-            if self._state in (ChatSessionState.CLOSED, ChatSessionState.FAILED):
+            if self._closing or self._state in (ChatSessionState.CLOSED, ChatSessionState.FAILED):
                 raise ChatSessionClosedError("session is closed")
             if self._state != ChatSessionState.READY:
                 raise ChatSessionError(
@@ -309,12 +488,12 @@ class LlamaCppChatSession(ChatSession):
 
         try:
             if self._proc.poll() is not None:
-                self._set_state(ChatSessionState.FAILED)
+                self._fail_turn()
                 raise ChatProcessError("runtime process is no longer running")
             self._proc.stdin.write(prompt.encode("utf-8") + b"\n")  # type: ignore[union-attr]
             self._proc.stdin.flush()  # type: ignore[union-attr]
         except (OSError, ValueError) as error:
-            self._set_state(ChatSessionState.FAILED)
+            self._fail_turn()
             raise ChatProcessError("could not write prompt: %s" % error) from error
 
         with self._buf_cond:
@@ -334,14 +513,12 @@ class LlamaCppChatSession(ChatSession):
             if _is_end_of_turn(txt):
                 break
             if self._proc.poll() is not None:
-                with self._state_lock:
-                    if self._state == ChatSessionState.GENERATING:
-                        self._state = ChatSessionState.FAILED
+                self._fail_turn()
                 raise ChatProcessError(
                     "runtime process ended before turn completed"
                 )
             if time.monotonic() >= deadline:
-                self._set_state(ChatSessionState.FAILED)
+                self._fail_turn()
                 raise ChatSessionError("timed out waiting for the turn to complete")
             time.sleep(0.02)
 
@@ -356,9 +533,16 @@ class LlamaCppChatSession(ChatSession):
             metrics=metrics,
         )
         with self._state_lock:
+            if self._closing:
+                raise ChatProcessError("runtime session closed before turn was committed")
             self._turns.append(turn)
             self._state = ChatSessionState.READY
         return turn
+
+    def _fail_turn(self) -> None:
+        with self._state_lock:
+            if self._state == ChatSessionState.GENERATING and not self._closing:
+                self._state = ChatSessionState.FAILED
 
     def cancel(self) -> None:
         with self._state_lock:
@@ -397,6 +581,7 @@ class LlamaCppChatSession(ChatSession):
 
     def close(self) -> None:
         with self._state_lock:
+            self._closing = True
             state = self._state
         if state == ChatSessionState.CLOSED:
             self._join_readers()
@@ -467,148 +652,178 @@ def _validate_selected_inputs(
         raise ChatLaunchError("partial artifacts cannot be executed")
     return None
 
-class OpenVINOChatSession(ChatSession):
-    """Conservative OpenVINO chat session with explicit, per-session history.
+class OpenVINOChatAuthorizationError(ChatSessionError):
+    """The session's pinned artifact or admission is no longer usable."""
 
-    The session owns only its conversation history and turn lock. It does NOT
-    own the underlying OpenVINO pipeline: ``OpenVINOInferenceService`` may
-    cache a pipeline, so closing a session must not release resources that
-    could belong to the service or to another session.
-    """
+
+class OpenVINOChatSession(ChatSession):
+    """An admitted OpenVINO conversation with one exclusively owned pipeline."""
+
+    max_tokens = 32
+    max_generation_tokens = 128
+    max_history_turns = 10
+    max_history_chars = 4000
 
     def __init__(
         self,
-        manifest_path,
+        admission: OpenVINOAdmission,
+        identity: OpenVINOArtifactIdentity,
         *,
-        device: str = "CPU",
-        service,
-        max_new_tokens: int = 8,
-        max_transcript_chars: int = 4000,
+        device: str,
+        service: OpenVINOInferenceService,
+        initial_turns: tuple[ChatTurn, ...] = (),
     ) -> None:
-        if isinstance(max_transcript_chars, bool) or not isinstance(max_transcript_chars, int):
-            raise ChatSessionConfigError(
-                "max_transcript_chars must be a positive integer, got "
-                f"{type(max_transcript_chars).__name__}"
-            )
-        if max_transcript_chars <= 0:
-            raise ChatSessionConfigError(
-                f"max_transcript_chars must be positive, got {max_transcript_chars}"
-            )
-        self._manifest_path = Path(manifest_path)
+        self._identity = identity
         self._device = device
+        self._admission = admission
         self._service = service
-        self._max_new_tokens = max_new_tokens
-        self._max_transcript_chars = max_transcript_chars
-        self._history: list[tuple[str, str]] = []
+        self._history = [(turn.user, turn.assistant) for turn in initial_turns]
+        self._turn_count = len(initial_turns)
+        self._restoring = bool(initial_turns)
         self._lock = threading.Lock()
-        self._closed = False
-        self._closed_lock = threading.Lock()
-        self._closed_cv = threading.Condition(self._closed_lock)
-        # Number of send() calls that have started a generation but have not yet
-        # finished (they hold self._lock). close() waits until this is zero so
-        # an in-flight turn completes before the service is shut down.
-        self._active_sends = 0
-        # Service ownership: this session creates (acquires) the service when it
-        # is supplied from this phase (None means the owner passes one in).
-        self._service_owned = True
-        # Service close is invoked at most once even with concurrent close()
-        # calls (see _close_service).
-        self._service_closed = False
-        self._service_closed_lock = threading.Lock()
+        self._operation_lock = threading.Lock()
+        self._active_operation: tuple[str, threading.Event] | None = None
+        self._used_operations: set[str] = set()
+        self._cancelled_operation: str | None = None
+        self._closing = threading.Event()
+        self.state = ChatSessionState.STARTING
+        try:
+            if (
+                len(initial_turns) > self.max_history_turns
+                or sum(len(user) + len(reply) for user, reply in self._history) >= self.max_history_chars
+            ):
+                raise ChatContextLimitError("Restored OpenVINO history exceeds the session limits")
+            self._service.initialize_chat(
+                admission, identity, device=device, history=tuple(self._history),
+            )
+            self.cancel_supported = device == "CPU" and service.supports_chat_cancellation()
+        except Exception:
+            self._service.close()
+            raise
+        self.state = ChatSessionState.READY
 
-    def _check_open(self) -> None:
-        if self._closed:
-            raise ChatSessionClosedError("session is closed")
-
-    def send(self, prompt: str) -> ChatTurn:
-        # The session lock serialises turns. Nothing may start a generation after
-        # this session has been closed, so the closed state is checked here,
-        # under the session lock.
+    def send(
+        self, prompt: str, *, max_tokens: int | None = None, operation_id: str | None = None,
+    ) -> ChatTurn:
         with self._lock:
-            with self._closed_cv:
-                if self._closed:
-                    raise ChatSessionClosedError("session is closed")
-                self._active_sends += 1
-            try:
-                # The current turn must fit on its own, with its role prefix, before
-                # any older turn is considered for removal.
-                current_transcript = "User: " + prompt + "\nAssistant:"
-                if len(current_transcript) > self._max_transcript_chars:
-                    raise ChatSessionConfigError(
-                        "prompt exceeds max_transcript_chars "
-                        f"({len(current_transcript)} > {self._max_transcript_chars})"
-                    )
-                # Keep the newest history turns until the full transcript (history
-                # plus the current turn, with role prefixes) fits within the limit.
-                # Older turns are dropped from the transcript, while the full
-                # history stays intact on the session.
-                selected = list(self._history)
-                while True:
-                    parts = []
-                    for user_text, assistant_text in selected:
-                        parts.append("User: " + user_text + "\nAssistant: " + assistant_text)
-                    parts.append("User: " + prompt + "\nAssistant:")
-                    full_prompt = "\n".join(parts)
-                    if len(full_prompt) <= self._max_transcript_chars:
-                        break
-                    selected.pop(0)
-                result = self._service.generate(
-                    self._manifest_path,
-                    full_prompt,
-                    device=self._device,
-                    max_new_tokens=self._max_new_tokens,
+            if self._closing.is_set() or self.state != ChatSessionState.READY:
+                raise ChatSessionClosedError("session is closed or has failed")
+            tokens = self.max_tokens if max_tokens is None else max_tokens
+            if type(tokens) is not int or not 1 <= tokens <= self.max_generation_tokens:
+                raise ChatTokenLimitError(
+                    f"max_tokens must be between 1 and {self.max_generation_tokens}"
                 )
-                turn = ChatTurn(user=prompt, assistant=result.text)
-                # Append only after a successful generation, never on failure.
-                self._history.append((prompt, result.text))
-                return turn
-            finally:
-                with self._closed_cv:
-                    self._active_sends -= 1
-                    self._closed_cv.notify_all()
+            if not prompt.strip():
+                raise ChatSessionConfigError("prompt must be non-empty")
+            if len(prompt) > self.max_history_chars:
+                raise ChatContextLimitError("OpenVINO chat prompt exceeds 4000 characters")
 
-    def _close_service(self) -> None:
-        # Close the exclusive service exactly once. This method is idempotent
-        # with respect to repeated calls on the same session.
-        with self._service_closed_lock:
-            if self._service_closed:
-                return
-            self._service_closed = True
-        # Delegates to the service, which is responsible for its own pipeline
-        # cache and resource release policy. OpenVINO native resource cleanup
-        # is not assumed beyond this reference drop.
+            # Keep a contiguous suffix of complete exchanges. This guard caps
+            # message storage and input text independently of model context.
+            selected = self._history.copy()
+            remaining = self.max_history_chars - len(prompt)
+            while sum(len(user) + len(reply) for user, reply in selected) > remaining:
+                if self._restoring:
+                    raise ChatContextLimitError("Prompt and restored OpenVINO history exceed the session limits")
+                selected.pop(0)
+
+            cancellation = None
+            with self._operation_lock:
+                if self._closing.is_set():
+                    raise ChatSessionClosedError("session is closing")
+                if operation_id is not None:
+                    if not self.cancel_supported or operation_id in self._used_operations:
+                        raise ChatSessionConfigError("The operation cannot be started")
+                    cancellation = threading.Event()
+                    self._used_operations.add(operation_id)
+                    self._active_operation = (operation_id, cancellation)
+                self._cancelled_operation = None
+                self.state = ChatSessionState.GENERATING
+            try:
+                result = self._service.generate(
+                    self._admission, self.identity, self.identity.manifest_path, prompt,
+                    device=self.device, max_new_tokens=tokens, history=tuple(selected),
+                    **({"cancellation": cancellation} if cancellation is not None else {}),
+                )
+            except OpenVINOGenerationCancelled as error:
+                with self._operation_lock:
+                    self._active_operation = None
+                    self._cancelled_operation = operation_id
+                    self.state = ChatSessionState.READY
+                raise OpenVINOChatTurnCancelled(str(error)) from error
+            except (AdmissionDeniedError, OpenVINOPreparationError) as error:
+                self._fail()
+                raise OpenVINOChatAuthorizationError(str(error)) from error
+            except OpenVINOInferenceError as error:
+                self._fail()
+                raise ChatProcessError(str(error)) from error
+            except Exception:
+                self._fail()
+                raise
+            finally:
+                with self._operation_lock:
+                    self._active_operation = None
+
+            self._history = [*selected, (prompt, result.text)][-self.max_history_turns:]
+            while sum(len(user) + len(reply) for user, reply in self._history) > self.max_history_chars:
+                self._history.pop(0)
+            self._turn_count += 1
+            self._restoring = False
+            self.state = ChatSessionState.READY
+            return ChatTurn(user=prompt, assistant=result.text, metrics=result.metrics)
+
+    def _fail(self) -> None:
+        with self._operation_lock:
+            self._active_operation = None
+            self.state = ChatSessionState.FAILED
         self._service.close()
 
+    def request_cancel(self, operation_id: str) -> str:
+        with self._operation_lock:
+            if not self.cancel_supported or self._closing.is_set():
+                return "not_active"
+            if operation_id == self._cancelled_operation:
+                return "cancelled"
+            active = self._active_operation
+            if active is not None and operation_id == active[0]:
+                active[1].set()
+                self.state = ChatSessionState.CANCELING
+                return "pending"
+            if self.state is ChatSessionState.READY and operation_id not in self._used_operations:
+                return "not_started"
+            return "not_active"
+
     def cancel(self) -> None:
-        # OpenVINO GenAI generation is not cancellable through the current
-        # service API. This is a documented no-op, not a real interruption.
-        return None
+        with self._operation_lock:
+            if self._active_operation is not None:
+                self._active_operation[1].set()
+
+    def begin_shutdown(self) -> None:
+        """Request cooperative cancellation while the handler owns the result."""
+        self._closing.set()
+        self.cancel()
 
     def close(self) -> None:
-        # This method waits for active turns to finish before stopping the
-        # service, so an in-flight send is allowed to complete normally.
-        # The service is closed exactly once (and only by the closing session
-        # that owns it). Concurrent close() calls never double-close the
-        # service or deadlock: the closed state and the service-close flag are
-        # guarded by their own locks and the block below runs at most once per
-        # session.
-        with self._closed_cv:
-            # Wait until there are no active sends (each send holds the session
-            # lock while generating). We are inside the closed condition's lock,
-            # and send() only uses _closed_cv briefly under _lock, so the order
-            # is: _lock (send) -> _closed_cv; _closed_cv (close) -> no reverse
-            # acquisition, hence no lock ordering deadlock.
-            if self._closed:
-                while self._active_sends > 0:
-                    self._closed_cv.wait()
+        self.begin_shutdown()
+        with self._lock:
+            if self.state is ChatSessionState.CLOSED:
                 return
-            # Mark as closing so no new sends are admitted.
-            self._closed = True
-            while self._active_sends > 0:
-                self._closed_cv.wait()
-            self._close_service()
-            self._closed_cv.notify_all()
+            self._service.close()
+            self._history.clear()
+            self.state = ChatSessionState.CLOSED
+
+    @property
+    def identity(self) -> OpenVINOArtifactIdentity:
+        return self._identity
+
+    @property
+    def device(self) -> str:
+        return self._device
 
     @property
     def history(self) -> list[tuple[str, str]]:
-        return list(self._history)
+        return self._history.copy()
+
+    @property
+    def turn_count(self) -> int:
+        return self._turn_count

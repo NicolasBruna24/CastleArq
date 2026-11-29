@@ -16,16 +16,18 @@ projection, reconciliation, evaluation, decision or execution.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .admission import EvaluationAdmission
 from .application_wiring import compose_and_integrate
 from .compatibility_knowledge import KnowledgeRegistry, KnowledgeScope
-from .compatibility_domain import CheckStatus, CompatibilityStatus
+from .evaluation_policy import EvaluationOrigin, EvaluationPolicyConfig
 from .evaluation_composition import compose_evaluation
 from .evaluation_pipeline import StrictEvaluation
+from .gguf_evaluation import GGUEvaluationError, evaluate_gguf_artifact
 from .gguf_reader import (
     GGUFArchitectureEvidence,
     GGUFReadError,
@@ -38,11 +40,19 @@ from .models import ArtifactSpec, ModelSpec
 from .observation_knowledge import IntegrationResult
 from .resolver import ModelArtifactResolutionError, ModelArtifactResolver
 from .runtime_artifact_evidence import RuntimeArtifactEvidence
-from .runtime_artifact_observer import RuntimeArtifactObserver
+from .runtime_backend_evidence import RuntimeBackendEvidence
+from .runtime_artifact_observer import (
+    GGUFLoadTarget,
+    RuntimeArtifactObserver,
+    RuntimeObservationError,
+    VerifiedGGUFLoad,
+)
+from .resolver import ResolvedModelArtifact
+from .runtime_devices import RuntimeDevice
 from .runtimes import detect_llama_capability
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from .runtimes import RuntimeCapability
+    from .runtime_identity import RuntimeIdentity
 
 __all__ = [
     "EvaluateCompatibilityDependencies",
@@ -58,13 +68,21 @@ class EvaluateCompatibilityDependencies:
 
     model_store: ModelStore | None = None
     models: tuple[ModelSpec, ...] | None = None
-    capability: RuntimeCapability | None = None
+    capability: RuntimeIdentity | None = None
     registry: KnowledgeRegistry | None = None
     integrate_fn: Callable[[], IntegrationResult] | None = None
     evaluate_fn: Callable[..., StrictEvaluation] | None = None
     evidence_reader: Callable[[Path], GGUFArchitectureEvidence] | None = None
-    runtime_artifact_observer: Callable[..., RuntimeArtifactEvidence] | None = None
+    runtime_artifact_evidence_producer: (
+        Callable[..., RuntimeArtifactEvidence | VerifiedGGUFLoad | None] | None
+    ) = None
+    runtime_artifact_device: str | None = None
+    runtime_device: RuntimeDevice | None = None
+    runtime_backend_evidence: RuntimeBackendEvidence | None = None
     observe_runtime_artifact: bool = True
+    # Internal orchestration may pass the already-resolved artifact so target
+    # selection and strict evaluation are bound to one resolution.
+    resolved_model_artifact: ResolvedModelArtifact | None = None
 
 
 @dataclass(frozen=True)
@@ -74,90 +92,41 @@ class EvaluateModelCompatibilityResult:
     model_id: str
     artifact: ArtifactSpec | None
     runtime: str | None
-    capability: RuntimeCapability | None
+    capability: RuntimeIdentity | None
     evaluation: StrictEvaluation | None
     integration: IntegrationResult | None
     status: str
     blocking_outcome: str | None
-    # B9.66: propagated from ``ResolvedModelArtifact.imported``. The strict
-    # compatibility result is NOT altered by this flag -- an imported artifact
-    # whose logical identity is unknown still evaluates to
-    # INSUFFICIENT_EVIDENCE. Only the admission projection that follows is
-    # scoped by it.
-    imported: bool = False
+    # This typed origin is populated from ModelArtifactResolver, never from a
+    # public request parameter. It scopes policy without asserting identity.
+    origin: EvaluationOrigin = EvaluationOrigin.CATALOG
+    runtime_artifact_evidence: RuntimeArtifactEvidence | None = None
+    verified_load: VerifiedGGUFLoad | None = field(default=None, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.origin, EvaluationOrigin):
+            raise ValueError("origin must be an EvaluationOrigin")
 
-_NON_BLOCKING_E2E_UNKNOWNS = frozenset({
-    "runtime artifact support",
-    "runtime backend support",
-})
-
-#: B9.66: an imported artifact has no catalog model, so "artifact-model
-#: identity" is UNKNOWN by construction rather than by uncertainty -- there is
-#: no prior claim for it to contradict. The check is still evaluated and still
-#: reported as UNKNOWN; it is never promoted to PASSED, and INCOMPATIBLE
-#: remains blocking for imported artifacts exactly as for catalog ones.
-_IMPORT_NON_BLOCKING_UNKNOWNS = frozenset({
-    "artifact-model identity",
-})
-
-
-def _non_blocking_unknowns(imported: bool) -> frozenset[str]:
-    """Return the UNKNOWN check names that may coexist with admission.
-
-    For every artifact CastleArq already tolerates runtime-side evidence gaps.
-    An imported artifact additionally tolerates the catalog-identity gap, which
-    is the one condition that cannot be established at all for a file the
-    catalog never described. ``imported=False`` returns the original set
-    unchanged, so catalog admission policy is bit-for-bit identical.
-    """
-    if imported:
-        return _NON_BLOCKING_E2E_UNKNOWNS | _IMPORT_NON_BLOCKING_UNKNOWNS
-    return _NON_BLOCKING_E2E_UNKNOWNS
+    @property
+    def imported(self) -> bool:
+        """Compatibility view for existing reports and API payloads."""
+        return self.origin is EvaluationOrigin.LOCAL_IMPORT
 
 
 def to_admission(
     result: EvaluateModelCompatibilityResult | None,
+    *,
+    policy: EvaluationPolicyConfig | None = None,
 ) -> EvaluationAdmission:
-    """Project a completed evaluation result into the Execute admission seam.
+    """Return an admission through the authoritative policy decision path.
 
-    This is deliberately a pure, fail-closed projection.  It carries only the
-    application status and strict verdict; diagnostics and model/artifact
-    identity remain on ``EvaluateModelCompatibilityResult``.  A missing or
-    malformed result is represented as a blocked admission and can never allow
-    execution.
+    This public compatibility wrapper intentionally contains no UNKNOWN
+    tolerances. ``apply_policy_to_admission`` owns policy evaluation and mints
+    the final admission from its decision.
     """
-    if result is None:
-        return EvaluationAdmission(status="blocked")
-    verdict = None
-    evaluation = getattr(result, "evaluation", None)
-    strict_result = getattr(evaluation, "result", None)
-    if strict_result is not None:
-        verdict = getattr(strict_result, "status", None)
-    if isinstance(verdict, str) and verdict == CompatibilityStatus.INSUFFICIENT_EVIDENCE:
-        checks = getattr(strict_result, "checks", ())
-        if not isinstance(checks, (tuple, list)):
-            checks = ()
-        unknown_names = {
-            getattr(check, "name", None)
-            for check in checks
-            if getattr(check, "status", None) is CheckStatus.UNKNOWN
-        }
-        failed = any(
-            getattr(check, "status", None) is CheckStatus.FAILED for check in checks
-        )
-        if (
-            not failed
-            and unknown_names
-            and unknown_names <= _non_blocking_unknowns(
-                getattr(result, "imported", False)
-            )
-        ):
-            verdict = "compatible"
-    return EvaluationAdmission(
-        status=getattr(result, "status", "blocked"),
-        verdict=verdict if isinstance(verdict, str) else None,
-    )
+    from .evaluation_admission import apply_policy_to_admission
+
+    return apply_policy_to_admission(result, policy=policy).admission
 
 
 def _blocked(
@@ -166,7 +135,7 @@ def _blocked(
     *,
     artifact: ArtifactSpec | None = None,
     runtime: str | None = None,
-    capability: RuntimeCapability | None = None,
+    capability: RuntimeIdentity | None = None,
     integration: IntegrationResult | None = None,
 ) -> EvaluateModelCompatibilityResult:
     return EvaluateModelCompatibilityResult(
@@ -178,7 +147,66 @@ def _blocked(
         integration=integration,
         status="blocked",
         blocking_outcome=outcome,
+        origin=EvaluationOrigin.CATALOG,
     )
+
+
+def _observe_runtime_artifact(
+    deps: EvaluateCompatibilityDependencies,
+    capability: RuntimeIdentity,
+    artifact: ArtifactSpec,
+    artifact_path: Path | None,
+    backend: str | None,
+    architecture_evidence: GGUFArchitectureEvidence,
+) -> RuntimeArtifactEvidence | None:
+    if not deps.observe_runtime_artifact:
+        return None
+
+    producer = deps.runtime_artifact_evidence_producer
+    if producer is None:
+        # The built-in observer uses the llama CLI contract, not HTTP.
+        if getattr(capability, "is_server", False) is True:
+            return None
+        producer = RuntimeArtifactObserver().observe
+
+    executable_path = getattr(capability, "executable_path", None)
+    device = deps.runtime_artifact_device
+    if device is None and backend is not None:
+        device = getattr(capability, "backend_argument", lambda _: None)(backend)
+    observation_arguments = dict(
+        executable_path=executable_path,
+        runtime_identity=executable_path or capability.name,
+        runtime_version=getattr(capability, "version", None),
+        artifact_path=artifact_path,
+        artifact_reference=artifact.artifact_id,
+        artifact_format=artifact.format,
+        artifact_architecture=architecture_evidence.architecture_raw,
+        device=device,
+    )
+    if deps.runtime_device is not None:
+        observation_arguments["expected_device"] = deps.runtime_device
+    return producer(**observation_arguments)
+
+
+def _observe_gguf_load(
+    deps: EvaluateCompatibilityDependencies,
+    capability: RuntimeIdentity,
+    target: GGUFLoadTarget,
+) -> RuntimeArtifactEvidence | VerifiedGGUFLoad | None:
+    if deps.runtime_artifact_evidence_producer is not None:
+        return deps.runtime_artifact_evidence_producer(target=target)
+    # The built-in observer uses the CLI protocol.
+    if getattr(capability, "is_server", False) is True:
+        return None
+    if target.runtime_family != "llama.cpp" or target.backend not in ("cpu", "vulkan"):
+        return None
+    if target.backend == "vulkan" and (
+        target.requested_device is None
+        or target.requested_device.physical_identity is None
+        or not target.requested_device.physical_identity.verified
+    ):
+        return None
+    return RuntimeArtifactObserver().observe_verified_gguf(target)
 
 
 def evaluate_model_compatibility(
@@ -202,10 +230,11 @@ def evaluate_model_compatibility(
         capability = detect_llama_capability()
     # Application flow policy (spec 3.2/4): unavailable capability stops
     # the use case before B9.15. NOT a domain rule; B9.15 untouched here.
-    if capability.available is False:
+    if getattr(capability, "available", None) is False:
+        reason = capability.reason or "unknown"
         return _blocked(
             model_id,
-            "Runtime is not available: " + capability.name,
+            "Runtime is not available: " + capability.name + ": " + reason,
             runtime=capability.name,
             capability=capability,
         )
@@ -217,15 +246,31 @@ def evaluate_model_compatibility(
         models = deps.models
     else:
         models = get_catalog()
-    resolver = ModelArtifactResolver(store, models=models)
-    try:
-        resolved = resolver.resolve(
-            model_id, quantization=quantization, filename=filename
+    resolved = deps.resolved_model_artifact
+    if resolved is None:
+        resolver = ModelArtifactResolver(store, models=models)
+        try:
+            resolved = resolver.resolve(
+                model_id, quantization=quantization, filename=filename
+            )
+        except ModelArtifactResolutionError as error:
+            return _blocked(
+                model_id,
+                str(error),
+                runtime=capability.name,
+                capability=capability,
+            )
+    elif (
+        model_id not in {resolved.model.model_id, resolved.artifact.model_id}
+        or (filename is not None and filename != resolved.artifact.filename)
+        or (
+            quantization is not None
+            and quantization != resolved.artifact.quantization
         )
-    except ModelArtifactResolutionError as error:
+    ):
         return _blocked(
             model_id,
-            str(error),
+            "Resolved artifact does not match the requested model selectors",
             runtime=capability.name,
             capability=capability,
         )
@@ -233,6 +278,88 @@ def evaluate_model_compatibility(
         registry = deps.registry
     else:
         registry = INITIAL_KNOWLEDGE_REGISTRY
+
+    # --- B9-F2: integridad física y evaluación dinámica GGUF antes de B9.10 ---
+    # Para artefactos GGUF, se verifica SHA-256 frente a content_id y se lee
+    # la evidencia física de arquitectura mediante evaluate_gguf_artifact(),
+    # antes de aplicar la política de admisión. Si la integridad no se verifica
+    # (falta de content_id, hash incorrecto, archivo ausente o GGUF inválido),
+    # se falla de forma cerrada sin llegar a aplicar B9.10.
+    # Match the format comparison used by validate_admission_content_binding.
+    # Keep the declared format on the artifact for the strict evaluation.
+    is_gguf = (resolved.artifact.format or "").strip().lower() == "gguf"
+    if is_gguf:
+        try:
+            gguf_eval = evaluate_gguf_artifact(
+                resolved,
+                registry,
+                capability,
+                backend=backend,
+                required_capabilities=tuple(required_capabilities),
+                scope=scope,
+                observe_artifact=partial(_observe_gguf_load, deps, capability)
+                if deps.observe_runtime_artifact else None,
+                runtime_artifact_device=deps.runtime_artifact_device,
+                runtime_device=deps.runtime_device,
+                runtime_backend_evidence=deps.runtime_backend_evidence,
+            )
+        except (GGUEvaluationError, RuntimeObservationError, OSError) as error:
+            return _blocked(
+                resolved.model.model_id,
+                str(error),
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        if not gguf_eval.integrity_verified:
+            return _blocked(
+                resolved.model.model_id,
+                "Integrity verification failed: no content_id or hash mismatch",
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        # Ruta GGUF completa: integración, evidencia y devolución anticipada.
+        if deps.integrate_fn is not None:
+            integrate_fn = deps.integrate_fn
+        else:
+            integrate_fn = compose_and_integrate
+        try:
+            integration = integrate_fn()
+        except Exception as error:
+            return _blocked(
+                resolved.model.model_id,
+                "Integration failed: " + str(error),
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        if type(integration) is not IntegrationResult:
+            return _blocked(
+                resolved.model.model_id,
+                "Integration did not return an IntegrationResult",
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        return EvaluateModelCompatibilityResult(
+            model_id=resolved.model.model_id,
+            artifact=resolved.artifact,
+            runtime=capability.name,
+            capability=capability,
+            evaluation=gguf_eval.evaluation,
+            integration=integration,
+            status="evaluated",
+            blocking_outcome=None,
+            origin=(
+                EvaluationOrigin.LOCAL_IMPORT
+                if resolved.imported
+                else EvaluationOrigin.CATALOG
+            ),
+            runtime_artifact_evidence=gguf_eval.runtime_artifact_evidence,
+            verified_load=gguf_eval.verified_load,
+        )
+    # Ruta no-GGUF: determinar integrate_fn y continuar con el flujo existente.
     if deps.integrate_fn is not None:
         integrate_fn = deps.integrate_fn
     else:
@@ -263,23 +390,9 @@ def evaluate_model_compatibility(
     # may forbid any physical runtime observation. When disabled the observer
     # is neither instantiated nor invoked; the evaluation receives ``None`` --
     # absence of evidence, never a positive claim.
-    runtime_artifact_evidence: RuntimeArtifactEvidence | None = None
-    if deps.observe_runtime_artifact:
-        observer: Any = deps.runtime_artifact_observer
-        if observer is None:
-            observer = RuntimeArtifactObserver().observe
-        runtime_artifact_evidence = observer(
-            executable_path=capability.executable_path,
-            runtime_identity=capability.executable_path or capability.name,
-            runtime_version=capability.version,
-            artifact_path=artifact_path,
-            artifact_reference=resolved.artifact.artifact_id,
-            artifact_format=resolved.artifact.format,
-            artifact_architecture=architecture_evidence.architecture_raw,
-            device=(
-                capability.backend_argument(backend) if backend is not None else None
-            ),
-        )
+    runtime_artifact_evidence = _observe_runtime_artifact(
+        deps, capability, resolved.artifact, artifact_path, backend, architecture_evidence
+    )
     try:
         integration = integrate_fn()
     except Exception as error:
@@ -313,6 +426,7 @@ def evaluate_model_compatibility(
         scope=scope,
         physical_evidence=architecture_evidence,
         runtime_artifact_evidence=runtime_artifact_evidence,
+        runtime_backend_evidence=deps.runtime_backend_evidence,
     )
     return EvaluateModelCompatibilityResult(
         model_id=resolved.model.model_id,
@@ -323,5 +437,10 @@ def evaluate_model_compatibility(
         integration=integration,
         status="evaluated",
         blocking_outcome=None,
-        imported=resolved.imported,
+        origin=(
+            EvaluationOrigin.LOCAL_IMPORT
+            if resolved.imported
+            else EvaluationOrigin.CATALOG
+        ),
+        runtime_artifact_evidence=runtime_artifact_evidence,
     )

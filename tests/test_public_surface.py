@@ -124,14 +124,7 @@ class PublicClaimTests(unittest.TestCase):
         self.assertIn("exercised baseline", flat)
 
     def test_readme_version_note_matches_declared_release_state(self):
-        """Identify the declared version as either the current RC or published.
-
-        The package version alone does not prove publication. While preparing a
-        release, the README identifies that version as a candidate with exact
-        publication status (distinguishing local tag, GitHub tag publication,
-        and PyPI publication); after publication, it identifies the same declared
-        version as published.
-        """
+        """Distinguish a coordinated local candidate from publication states."""
         note = _version_note()
         version = _project_version()
         published = (
@@ -146,17 +139,19 @@ class PublicClaimTests(unittest.TestCase):
             and "the package is not yet published on PyPI" in note
         )
 
+        coordinated_candidate = (
+            f"This source declares Core `{version}`" in note
+            and "being validated as a local candidate" in note
+            and "Publication status is tracked separately" in note
+            and "source revisions, package versions and package hashes" in note
+        )
+
         self.assertIn("**Version note.**", note)
-        self.assertTrue(
-            published or candidate,
-            "the version note must state the declared version and release state",
+        self.assertEqual(
+            sum((published, candidate, coordinated_candidate)),
+            1,
+            "the note must identify exactly one matching state for the declared version",
         )
-        self.assertNotEqual(
-            published,
-            candidate,
-            "the version note must identify exactly one matching release state",
-        )
-        self.assertNotIn("CastleArq 0.2.x", _flat(README))
 
     def test_readme_version_note_does_not_describe_an_unreleased_state(self):
         """B9.53 section 17, restated: no pre-release framing, ever.

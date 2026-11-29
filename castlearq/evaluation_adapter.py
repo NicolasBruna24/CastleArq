@@ -37,10 +37,10 @@ knowledge (B9.8 design, ratified decisions N-1..N-4):
   anything outside it becomes ``None`` (UNKNOWN downstream), never
   UNSUPPORTED.
 
-Purity: this module imports neither ``castlearq.runtimes`` (the capability arrives
-as an already-built value object; the type hint uses ``TYPE_CHECKING``) nor
-any I/O, process, network or environment facility. Same inputs always yield
-equal outputs; inputs are never mutated.
+Purity: this module imports neither ``castlearq.runtimes`` (the runtime
+identity arrives as an already-built value object; the type hint uses
+``TYPE_CHECKING``) nor any I/O, process, network or environment facility.
+Same inputs always yield equal outputs; inputs are never mutated.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ from .model_domain import (
 from .models import ArtifactSpec, ModelSpec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
-    from .runtimes import RuntimeCapability
+    from .runtime_identity import RuntimeIdentity
 
 #: Ratified decision N-4: closed declarative canonical identity table.
 CANONICAL_BACKENDS: tuple[tuple[str, str], ...] = (
@@ -137,7 +137,7 @@ def to_artifact(spec: ArtifactSpec) -> ModelArtifact:
 
 
 def resolve_runtime(
-    registry: KnowledgeRegistry, capability: "RuntimeCapability"
+    registry: KnowledgeRegistry, capability: "RuntimeIdentity"
 ) -> KnowledgeSubject:
     """Resolve the canonical RUNTIME subject by EXACT id membership only.
 
@@ -189,7 +189,7 @@ def runtime_scope(scope: KnowledgeScope | None = None) -> KnowledgeScope:
 
 def build_evaluation_context(
     registry: KnowledgeRegistry,
-    capability: "RuntimeCapability",
+    capability: "RuntimeIdentity",
     backend: str | None = None,
     required_capabilities: tuple[str, ...] | list[str] = (),
     scope: KnowledgeScope | None = None,

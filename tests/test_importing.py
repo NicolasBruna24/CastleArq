@@ -20,6 +20,7 @@ from castlearq.execution import (
 from castlearq.importing import ImportStatus, LocalArtifactImporter
 from castlearq.model_store import ModelStore
 from castlearq.models import ArtifactSpec, ArtifactState
+from castlearq.resolver import ModelArtifactResolver
 
 
 def _gguf(entries=(), *, version=3, magic=b"GGUF"):
@@ -149,6 +150,35 @@ class LegacyManifestTests(_ImportCase):
         (manifest_dir / "manifest.json").write_text(json.dumps(manifest))
         stored = self.store.inspect_manifest(manifest_dir / "manifest.json", verify=False)
         self.assertEqual(stored.state, ArtifactState.DOWNLOADED)
+
+
+class BackendDeclarationTests(_ImportCase):
+    """Línea A: el importador GGUF declara backend=\"gguf\" explícitamente."""
+
+    def test_imported_gguf_manifest_has_backend_gguf(self):
+        """El manifiesto de un GGUF importado debe declarar backend: "gguf"."""
+        result = self.importer.import_artifact(self._write("model.gguf"))
+        self.assertEqual(result.status, ImportStatus.IMPORTED)
+        self.assertEqual(result.artifact.backend, "gguf")
+        self.assertEqual(result.artifact.format, "GGUF")
+
+    def test_imported_gguf_manifest_persists_backend(self):
+        """El backend se persiste en el manifiesto y es legible por el store."""
+        result = self.importer.import_artifact(self._write("model.gguf"))
+        self.assertEqual(result.status, ImportStatus.IMPORTED)
+        manifests = list(self.store.root.rglob("manifest.json"))
+        self.assertEqual(len(manifests), 1)
+        payload = json.loads(manifests[0].read_text())
+        self.assertEqual(payload["backend"], "gguf")
+
+    def test_resolver_finds_imported_gguf_by_backend(self):
+        """El resolver encuentra el artefacto importado por backend == \"gguf\"."""
+        result = self.importer.import_artifact(self._write("model.gguf"), label="my-model")
+        self.assertEqual(result.status, ImportStatus.IMPORTED)
+        resolver = ModelArtifactResolver(self.store)
+        resolved = resolver.resolve(result.sanitized_label)
+        self.assertEqual(resolved.artifact.backend, "gguf")
+        self.assertEqual(resolved.artifact.content_id, result.content_id)
 
 
 if __name__ == "__main__":

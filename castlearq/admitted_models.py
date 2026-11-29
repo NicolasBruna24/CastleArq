@@ -92,11 +92,24 @@ def _from_stored(mid,s):
     return AdmittedModelRecord(model_id=mid,source=s.get("source"),repository=s.get("repository"),filename=s.get("filename"),quantization=s.get("quantization"),revision=s.get("revision"),accepted=AcceptedClaims(architecture=a.get("architecture"),parameter_count_b=a.get("parameter_count_b"),context_length=a.get("context_length"),format=a.get("format")),declaration_provenance=DeclarationProvenance(source=pv.get("source",s.get("source")),repository=pv.get("repository",s.get("repository")),captured_at=pv.get("captured_at",""),capture_context=pv.get("capture_context",""),location=pv.get("location")),accepted_at=s.get("accepted_at",""),observations=tuple(s.get("observations",())),pending_declaration=s.get("pending_declaration"),reconciliations=tuple(s.get("reconciliations",())))
 def describe(mid,src,repo,*,filename=None,quantization=None,revision=None,architecture=None,parameter_count_b=None,context_length=None,format=None,capture_context="explicit describe",location=None,captured_at=None):
     from .model_identity import resolve_admitted_model_id
+    from .identity_admission import lookup as _lookup
     _vt(mid,"model_id");_vt(src,"source");_vt(repo,"repository");_vt(capture_context,"capture_context")
     cl=_vc(architecture,parameter_count_b,context_length,format)
-    try: r=resolve_admitted_model_id(src,repo)
-    except Exception as e: raise AdmittedModelError(str(e)) from e
-    if r!=mid: raise AdmittedModelError("identity consistency check failed")
+    # B9-F1: una vinculación de identidad persistida (B9.95, identity_admission)
+    # tiene prioridad sobre la derivación. Si el locator (source, repository)
+    # está registrado, su model_id persistido debe coincidir con mid; si no está
+    # registrado, se aplica la regla existente curado → derivado.
+    persisted = _lookup(src, repo)
+    if persisted is not None:
+        if persisted != mid:
+            raise AdmittedModelError("identity consistency check failed")
+    else:
+        try:
+            r = resolve_admitted_model_id(src, repo)
+        except Exception as e:
+            raise AdmittedModelError(str(e)) from e
+        if r != mid:
+            raise AdmittedModelError("identity consistency check failed")
     now=captured_at or _utcnow();p=admitted_models_path();ms=_load(p);ex=ms.get(mid)
     acc={"architecture":cl.architecture,"parameter_count_b":cl.parameter_count_b,"context_length":cl.context_length,"format":cl.format}
     if ex is not None:

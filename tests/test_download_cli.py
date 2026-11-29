@@ -35,6 +35,7 @@ from castlearq.main import run_download
 from castlearq.model_store import ModelStore, UnsafePathError
 from castlearq.models import ArtifactSpec, ArtifactState
 from castlearq.resolver import ModelArtifactResolver
+from tests.evaluation_fixtures import gguf_header
 
 
 def _artifact(**overrides):
@@ -570,7 +571,7 @@ class ArtifactRegistrationVerticalTests(unittest.TestCase):
     download flow.
     """
 
-    CONTENT = b"synthetic GGUF payload for the B9.40 vertical slice"
+    CONTENT = gguf_header("llama")
     REPOSITORY = "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
     FILENAME = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
     MODEL_ID = "qwen2.5-coder-7b-instruct"
@@ -646,6 +647,8 @@ class ArtifactRegistrationVerticalTests(unittest.TestCase):
         )
         self.assertEqual(resolved.artifact.filename, self.FILENAME)
         self.assertEqual(resolved.artifact.artifact_id, self.artifact.artifact_id)
+        self.assertEqual(resolved.artifact.backend, "gguf")
+        self.assertIsNone(resolved.artifact.content_id)
 
     def test_second_run_sees_the_registered_artifact(self):
         """The registered manifest closes the cycle: no second transfer."""

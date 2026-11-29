@@ -32,6 +32,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from .offload_evidence import GpuOffloadEvidence
+from .runtime_devices import RuntimeDevice
+
 __all__ = [
     "ArtifactObservation",
     "RuntimeArtifactEvidence",
@@ -55,7 +58,10 @@ class RuntimeArtifactEvidence:
     ``artifact_architecture`` and ``backend`` are context that may be absent
     (``None``) when the runtime could not report it. The record carries no
     model identity, no manifest state, no generated text and no execution
-    result, and it is never persisted (B9.46.23 §5).
+    result, and it is never persisted (B9.46.23 §5). ``backend`` is the
+    requested device/backend argument; ``requested_device`` comes from
+    enumeration and ``selected_device`` comes from the runtime's load log.
+    Their identities remain unknown until BDF-to-PCI IDs are checked in sysfs.
     """
 
     runtime_identity: str
@@ -66,6 +72,10 @@ class RuntimeArtifactEvidence:
     backend: str | None
     observation: ArtifactObservation
     provenance: str
+    requested_device: RuntimeDevice | None = None
+    backend_initialized: bool | None = None
+    selected_device: RuntimeDevice | None = None
+    offload_evidence: GpuOffloadEvidence | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.runtime_identity, str) or not self.runtime_identity.strip():
@@ -92,6 +102,14 @@ class RuntimeArtifactEvidence:
             raise ValueError("observation must be an ArtifactObservation")
         if not isinstance(self.provenance, str) or not self.provenance.strip():
             raise ValueError("provenance must be a non-empty string")
+        if self.backend_initialized is not None and not isinstance(self.backend_initialized, bool):
+            raise ValueError("backend_initialized must be bool or None")
+        if self.requested_device is not None and not isinstance(self.requested_device, RuntimeDevice):
+            raise ValueError("requested_device must be a RuntimeDevice or None")
+        if self.selected_device is not None and not isinstance(self.selected_device, RuntimeDevice):
+            raise ValueError("selected_device must be a RuntimeDevice or None")
+        if self.offload_evidence is not None and not isinstance(self.offload_evidence, GpuOffloadEvidence):
+            raise ValueError("offload_evidence must be GpuOffloadEvidence or None")
 
     @property
     def supports_artifact(self) -> bool | None:

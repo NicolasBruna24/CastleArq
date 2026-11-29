@@ -9,17 +9,15 @@ llama.cpp is the runtime that loads the model and generates text. CastleArq
 manages model files, evaluates compatibility, applies admission and orchestrates
 execution against that runtime.
 
-> **Version note.** The current release candidate is `0.6.2`. The annotated tag
-> `v0.6.2` exists locally; it has not yet been published to GitHub, and the package
-> is not yet published on PyPI. Versions are identified by their annotated tags and
-> CastleArq publications. This source state advances the production source
-> state relative to the `v0.5.0` baseline: it adds the admitted-model journey
-> (`admit`/`describe`/`refresh`/`reconcile`/`show`), a bounded SFT+LoRA training
-> prototype, and GPU offload evidence, while the HTTP contract exposed to
-> Desktop (`/health` with `version`, `/v1/models`, `/v1/artifacts`) is unchanged.
-> Local GGUF files can still be brought into the model store with `import`, and
-> the `validate` command remains available for stored artifacts. Requires Python
-> 3.11 or newer.
+Core also manages local OpenVINO models. The project is independent and focuses
+on tested Intel hardware.
+
+> **Version note.** This source declares Core `0.7.0` and is being validated
+> as a local candidate. Publication status is tracked separately. Identify it
+> by its source revisions, package versions and package hashes.
+
+The scope proposed here is independent Core. Desktop remains a private
+candidate pending its Qt stability blocker.
 
 ## What problem does it solve?
 
@@ -80,39 +78,27 @@ Throughout this document:
 
 ## Installation
 
-```bash
-pip install castlearq
-```
+CastleArq is for developers already working with local AI models on Linux.
+It is not a consumer application. Linux is the exercised baseline. Use an isolated Python environment. The package declares Python 3.11 or later. The physical reference used Python 3.14.8 on Ubuntu 26.10. See [tested hardware, model profiles and runtime requirements](docs/runtime-compatibility.md).
 
-From a checkout:
+From the directory containing the selected wheel, sdist and its `SHA256SUMS`:
 
 ```bash
+sha256sum -c SHA256SUMS
 python3 -m venv .venv
 . .venv/bin/activate
-pip install .
+python -m pip install --no-index ./castlearq-0.7.0-py3-none-any.whl
+python -m pip check
 castlearq --version
 ```
 
-A previously built wheel or sdist can also be installed, for example
-`pip install dist/castlearq-0.5.1-py3-none-any.whl`. Installation needs neither
-`PYTHONPATH` nor the source tree afterwards, and the package contains no models.
+For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools and wheel, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.7.0.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the initial public scope.
 
-## Requirements
+Use `castlearq store` to inspect the active ModelStore. To isolate an import and its executions, supply the same absolute `--model-store PATH` to each command. Without it, Core looks at the configured model directory, XDG storage and the documented legacy fallback. Verify that enough disk space is available for a managed copy of the model.
 
-CastleArq is for **developers already working with local AI models on Linux who
-have, or can obtain, llama.cpp, and who use GGUF files.** It is not a consumer
-application.
+### Public runtime scope
 
-You need:
-
-- **Linux** as the exercised baseline.
-- **Python 3.11 or newer.**
-- **llama.cpp provided externally.** CastleArq does not install, build or vendor
-  it, and does not ship models, drivers, Vulkan, CUDA or ROCm. The official
-  `llama` launcher must be on your `PATH`.
-- **Disk space** for model files. A single 7B Q4_K_M artifact is roughly 4.4 GiB.
-
-The normal flow does not require `sudo` and does not modify your system.
+Observed GGUF CPU, observed GGUF Vulkan with the tested build and device, and OpenVINO CPU are the recommended profiles. OpenVINO GPU remains experimental outside supported public scope. GGUF context and destination offers depend on the selected artifact and runtime. All execution requests are subject to admission. See the [capability matrix](docs/runtime-compatibility.md).
 
 ## Runtime setup
 
@@ -140,41 +126,42 @@ availability and detected capabilities.
 | `PROBE_ERROR` | validation could not complete | read `reason`, check the llama.cpp install/build |
 | `UNKNOWN` | not enough evidence | read `reason` and re-run the diagnostic |
 
-`llama` is the official launcher. `llama-cli`, `llama-server` and `llama.app` do
-not automatically stand in for `llama` in CastleArq 0.5.x.
+`llama` is the official launcher. The observed HTTP path configures `llama-server` separately by absolute path and SHA-256.
 
 ## Quick start
 
-There are two routes, depending on whether you already have a model file. Both
-end in the same commands; they differ only in where the artifact comes from.
-
-### Route A: you already have a local GGUF
+Use an existing Llama 3.2 3B Instruct Q4_K_M GGUF for the observed CPU profile. Install the candidate first and set `RUNTIME_DIR` and `GGUF` to absolute local paths. Use build 10666 (`4e97ac86e`) for the server in this example. Ports 8000 (Core) and 8080 (owned runtime) must be free.
 
 ```bash
-# 1. Check the runtime CastleArq will drive
+export PATH="$RUNTIME_DIR:$PATH"
+STORE="$(mktemp -d)"
+SERVER_SHA=94befc7795b2b13aefe1d266c7fd7957f8cf20e99f2fedd77c5d344be4e92769
 castlearq runtime
-
-# 2. Import the file you already have; it reports the label to use next
-castlearq import ./my-model.gguf
-
-# 3. See what is stored and in what state
-castlearq list
-
-# 4. Validate that stored artifact: filesystem, size, integrity
-castlearq validate <LABEL>
-
-# 5. Check it can run here, and see the evidence
-castlearq compatibility <LABEL>
-
-# 6. Run a prompt
-castlearq execute <LABEL> "Reply with exactly: OK"
+castlearq import "$GGUF" --label p4c-llama --model-store "$STORE"
+castlearq list --model-store "$STORE"
+castlearq validate p4c-llama --model-store "$STORE"
+castlearq compatibility p4c-llama --backend CPU --model-store "$STORE"
 ```
 
-`import` runs nothing: it copies the file into the model store and prints the
-**label** you use as `<LABEL>` in the commands after it. The label is the
-operational identifier of the artifact, not a statement about which model the
-file is; a local file carries no evidence of that, so its logical identity may
-stay `UNKNOWN`.
+The passive check may report insufficient evidence before a verified runtime load. An observed execution supplies that evidence and applies strict admission before inference.
+
+```bash
+CONTENT_ID="$(sha256sum "$GGUF" | cut -d' ' -f1)"
+castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE" \
+  --llama-server "$RUNTIME_DIR/llama-server" --llama-server-sha256 "$SERVER_SHA" \
+  --observed-content-id "$CONTENT_ID"
+```
+
+From a second terminal, use the exact identifiers reported by inventory.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/artifacts
+curl -fsS http://127.0.0.1:8000/v1/run -H 'Content-Type: application/json' \
+  -d '{"model_id":"p4c-llama","artifact_id":"6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff","content_id":"6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff","backend":"CPU","prompt":"Reply with only CASTILLO.","max_tokens":32}'
+```
+
+The request uses the identified test artifact. For another artifact, replace both IDs with its inventory entries. The point request releases its owned runtime. Stop Core with Ctrl+C in the first terminal. The [HTTP contract](docs/http-api.md) covers live sessions and explicit closure.
 
 ### Route B: you need to get a model from the catalog
 
@@ -607,88 +594,16 @@ demonstrably failed.* It does not mean *this model will run well*.
 
 ## HTTP API
 
-```bash
-castlearq serve
-```
+Core exposes local health, catalog, managed inventory, inference and live sessions. See the [HTTP contract](docs/http-api.md) for request examples, restoration, cancellation and error codes. Use the service on loopback with trusted local clients. The current service has no authentication or TLS.
 
-`serve` is **not** a status-only endpoint. It starts an HTTP API and performs
-**real inference**:
-
-```text
-GET    /health                       -> liveness and version (this one is read-only)
-GET    /v1/models                    -> catalog
-GET    /v1/artifacts                 -> local artifacts
-POST   /v1/run                       -> RUNS a prompt (real inference)
-POST   /v1/chat/sessions             -> opens a live chat session
-POST   /v1/chat/sessions/{id}/turns  -> sends a prompt to that session
-GET    /v1/chat/sessions/{id}        -> session status
-DELETE /v1/chat/sessions/{id}        -> closes the session
-```
-
-The server binds loopback (`127.0.0.1`) by default and rejects non-loopback
-hosts. That is a property of **network exposure**.
-
-**Execution policy** is a separate matter, and the two should not be confused:
-HTTP execution applies the **same strict evaluation admission** as `execute`.
-Admission is a property of execution, not of the command or the transport. A
-model that strict evaluation does not admit is **not** executed over HTTP.
-
-| Status | Meaning |
-| --- | --- |
-| `200` | success (`model_id`, `output`, `exit_code`, `warnings`) |
-| `400` | malformed request |
-| `404` | model not in the local catalog |
-| `409` | an execution is already running (global lock, no queue) |
-| `403` | **admission denied** by the compatibility evaluation |
-| `422` | preparation failure (invalid artifact, no executable target) |
-| `500` | **evaluation error** — the evaluation failed; this is not a denial |
-| `503` | runtime unavailable, or the runner failed |
-
-A refusal returns only the admission summary:
-
-```json
-{
-  "error": "execution refused by compatibility admission",
-  "admission": { "status": "evaluated", "verdict": "incompatible" }
-}
-```
-
-Checks, diagnostics, evidence, local paths and exception details are never
-returned. For the full evaluation use `castlearq compatibility MODEL_ID`.
-
-A `500` means the evaluation **raised** (for example an unreadable GGUF), not
-that it denied: that is why no verdict is shown. Execution is refused in both
-cases.
-
-`POST /v1/chat/sessions` opens a live session, so it is subject to the same
-admission and the same global lock.
-
+Loopback binding limits network exposure. **Execution policy** applies the same
+strict evaluation admission as `execute`. A denied request returns HTTP 403.
 
 ## Limitations
 
-Current, factual limitations of this release:
+Compatibility is scoped to tested models, runtime revisions and hardware. New architectures and untested devices may lack evidence. Core uses one configured observed GGUF content per server instance. GGUF cancellation can include a shutdown grace period. OpenVINO has no configurable context selector. Availability of metrics varies by runtime and operation, and native OpenVINO GPU metrics are unavailable. The [compatibility guide](docs/runtime-compatibility.md) records the Qwen 503 and the separate native risk of experimental OpenVINO GPU.
 
-- **Linux is the exercised baseline.** The code inspects other platforms, but
-  only Linux has been run end to end.
-- **llama.cpp is an external dependency.** CastleArq does not install, build or
-  vendor it. Without a working `llama` launcher, nothing can run.
-- **Models are large.** A 7B Q4_K_M artifact is roughly 4.4 GiB; downloads need
-  network access, time and disk.
-- **The catalog currently contains 3 models.** `castlearq models` recommends from
-  that small catalog, so treat it as a starting point rather than a broad index.
-- **CastleArq does not perform inference itself.** It orchestrates llama.cpp.
-- **Memory figures are estimates.** They are derived from parameter count and
-  quantization, not measured, and are reported with a warning.
-- **No quantization, scheduling, clustering or multi-GPU features.** The backend
-  is selected for the detected hardware; there is no workload scheduler.
-- **One execution at a time.** The HTTP surface serialises execution behind a
-  single lock and answers `409` rather than queueing.
-- **Blocked revision mismatch.** A requested model revision that does not match
-  the revision stored on disk is refused, and the already stored artifact is
-  preserved; the download fails with a clear blocked error rather than replacing
-  the existing file. Use another revision or another artifact instead.
-- **No auth, TLS or persistence.** `serve` is loopback-only by design; chat
-  sessions live in memory only.
+Core keeps live sessions in memory. Desktop manages offline conversation storage in its own application and remains blocked for publication. Snap packaging is outside this distribution.
 
 ## Troubleshooting
 
@@ -844,8 +759,8 @@ physical identity) separately from its **logical identity**, which stays
 UNKNOWN: a local file carries no evidence of which model it is, of who
 published it, or of its integrity declaration. Only `general.architecture` is
 read, as physical GGUF evidence. Use `--label NAME` to choose the storage and
-presentation label; the store sanitizes it, and it is never used as a model id.
-Importing does not run anything: run the artifact later with `execute`.
+presentation label. The store sanitizes it and the imported selector can use it independently of logical catalog identity.
+Importing does not run the model. Use an admitted execution such as the observed CPU route above.
 
 `detect`, `runtime`, `models`, `list`, `store`, `compatibility`, `source`,
 `search`, `inspect` and `plan` are read-only: they change nothing.
@@ -990,10 +905,14 @@ python3 -m pip install ".[dev]"
 ```
 
 The same command runs on every push to `main` and on every pull request, across
-Python 3.11, 3.12 and 3.13. A red run is a validation failure: it is
+Python 3.11, 3.12, 3.13 and 3.14. A red run is a validation failure: it is
 diagnosed, not worked around. The suite needs no llama.cpp, no models and no
 GPU; tests that open a socket do so on `127.0.0.1` only. Working from a
-checkout is not required to use the installed package.
+checkout is not required to use the installed package. Native OpenVINO
+tests require the applicable SDK, model and explicit
+`CASTLEARQ_OPENVINO_CPU_IT=1` or `CASTLEARQ_OPENVINO_GPU_IT=1`.
+
+The proposed Core-only publication workflow requires successful Core CI and exact wheel and sdist byte matches for the tagged commit. Coordinated publication also requires paired Desktop evidence. See [contribution and maintenance policy](CONTRIBUTING.md).
 
 **CastleArq is developed by [Nicolás Bruna](https://www.nicobrunaf.dev/projects/castlearq/).**
 

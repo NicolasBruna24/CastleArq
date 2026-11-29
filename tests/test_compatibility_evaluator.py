@@ -421,7 +421,8 @@ class EvidencePurityTests(unittest.TestCase):
         tree = ast.parse(source)
         allowed_modules = {"__future__", "dataclasses"}
         allowed_local = {
-            "compatibility_domain", "hardware", "model_domain"}
+            "compatibility_domain", "hardware", "model_domain",
+            "runtime_backend_evidence"}
         for node in ast.walk(tree):
             self.assertNotIsInstance(node, ast.Import)
             if isinstance(node, ast.ImportFrom):

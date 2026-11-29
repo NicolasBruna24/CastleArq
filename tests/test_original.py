@@ -305,18 +305,21 @@ class MainRunTests(unittest.TestCase):
 
         admission = EvaluationAdmission("ok")
         outcome = RunOutcome(self.model.model_id, "ok\n", 0, ())
+        from castlearq.evaluation_admission import PolicyAdmissionOutcome
+
         with patch(
             "castlearq.main.evaluate_model_compatibility",
             return_value=Mock(warnings=()),
         ) as evaluate, patch(
-            "castlearq.main.to_admission", return_value=admission
-        ) as to_admission, patch(
+            "castlearq.main.apply_policy_to_admission",
+            return_value=PolicyAdmissionOutcome(admission=admission),
+        ) as apply_policy, patch(
             "castlearq.main.run_once", return_value=outcome
         ) as boundary:
             code = run_model(self.model.model_id, "hello")
         self.assertEqual(code, 0)
         self.assertEqual(evaluate.call_count, 1)
-        self.assertEqual(to_admission.call_count, 1)
+        self.assertEqual(apply_policy.call_count, 1)
         # The exact object created by the CLI travels through the boundary.
         self.assertIs(boundary.call_args.kwargs["admission"], admission)
 
@@ -396,7 +399,6 @@ class MainRunTests(unittest.TestCase):
                 integration=None,
                 status="evaluated",
                 blocking_outcome=None,
-                imported=False,
             ),
         ):
             out = io.StringIO()
@@ -415,6 +417,8 @@ class MainRunTests(unittest.TestCase):
                 self.model.model_id,
                 quantization="Q4_K_M",
                 filename="model.Q4_K_M.gguf",
+                artifact_id=None,
+                content_id=None,
             )
 
     def test_main_cli_forwards_selection_to_run(self):
@@ -958,11 +962,15 @@ class PerCommandFlagValidationTests(unittest.TestCase):
         self.assertEqual(exit_code, 2)
         self.assertIn("--prompt is not valid for command 'chat'", stderr)
 
-    def test_execute_rejects_backend(self):
-        """--backend belongs to compatibility alone; execute is unchanged."""
-        exit_code, _, stderr = self._run_cli(["execute", "--backend", "CPU"])
-        self.assertEqual(exit_code, 2)
-        self.assertIn("--backend is not valid for command 'execute'", stderr)
+    def test_execute_accepts_backend_and_timeout(self):
+        """B4.2.3: execute exposes the destination and timeout controls."""
+        with patch("castlearq.main.execute_command", return_value=0) as execute:
+            exit_code, _, stderr = self._run_cli(
+                ["execute", "m1", "hello", "--backend", "CPU", "--timeout", "37"]
+            )
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(execute.call_args.kwargs["backend"], "CPU")
+        self.assertEqual(execute.call_args.kwargs["timeout_seconds"], 37.0)
 
     def test_valid_flag_combinations_reach_command_functions(self):
         with patch("castlearq.main.run_download") as download_mock:

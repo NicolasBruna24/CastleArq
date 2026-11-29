@@ -25,15 +25,35 @@ name: release
 # release contract: renaming either silently breaks the publisher.
 
 on:
-  # Primer despliegue de v0.6.2: exclusivamente workflow_dispatch desde main.
+  # The v0.6.2 rollout established manual dispatch instead of a tag trigger.
   # No se usa `push: tags` para evitar que un push de tag active accidentalmente
   # este workflow durante el bootstrap. El checkout explícito del tag se hace
   # dentro del job `verify`.
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing annotated semver tag to publish, e.g. v0.6.2'
+        description: 'Existing annotated semver tag to publish, e.g. v0.7.0'
         required: true
+        type: string
+      scope:
+        description: Publication scope
+        required: true
+        type: choice
+        default: paired
+        options:
+          - paired
+          - core-only
+      core_ci_run:
+        description: Successful Core CI run ID required for core-only
+        required: false
+        type: string
+      desktop_commit:
+        description: Exact Desktop commit required for paired publication
+        required: false
+        type: string
+      desktop_ci_run:
+        description: Successful Desktop paired run ID required for paired publication
+        required: false
         type: string
 
 # Deny by default. `id-token: write` is granted only to the publish job.
@@ -53,9 +73,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     outputs:
       version: ${{ steps.identify.outputs.version }}
       tag: ${{ steps.identify.outputs.tag }}
+      commit: ${{ steps.resolve-tag.outputs.commit }}
     steps:
       - name: Identify release tag
         id: identify
@@ -66,8 +88,16 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
+          SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
+          case "$SCOPE" in
+            paired) ;;
+            core-only)
+              [[ "$EVENT_NAME" = workflow_dispatch && "$GITHUB_REF" = refs/heads/main ]]
+              ;;
+            *) echo "Unknown publication scope" >&2; exit 1 ;;
+          esac
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
             # The tag must be an explicit full ref name, never a branch-like or
@@ -122,6 +152,31 @@ jobs:
           COMMIT=$(git rev-parse "refs/tags/$TAG^{commit}")
           echo "Annotated tag $TAG resolves to $COMMIT"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Verify CI for the selected Core and Desktop commits
+        if: ${{ inputs.scope == 'paired' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_COMMIT: ${{ steps.resolve-tag.outputs.commit }}
+          DESKTOP_COMMIT: ${{ inputs.desktop_commit }}
+          DESKTOP_RUN: ${{ inputs.desktop_ci_run }}
+          DESKTOP_REPO: NicolasBruna24/CastleArq-Desktop
+        run: |
+          set -euo pipefail
+          [[ "$CORE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$DESKTOP_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$DESKTOP_RUN" =~ ^[1-9][0-9]*$ ]]
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$CORE_COMMIT&status=success&per_page=100" |
+            jq -es --arg sha "$CORE_COMMIT" --arg repo "$GITHUB_REPOSITORY" '
+              any(.[].workflow_runs[]; .head_sha == $sha and .head_repository.full_name == $repo
+                and .status == "completed" and .conclusion == "success"
+                and (.event == "push" or .event == "workflow_dispatch"))' >/dev/null
+          gh api "repos/$DESKTOP_REPO/actions/runs/$DESKTOP_RUN" |
+            jq -e --arg core "$CORE_COMMIT" --arg desktop "$DESKTOP_COMMIT" --arg repo "$DESKTOP_REPO" '
+              .path == ".github/workflows/ci.yml" and .head_repository.full_name == $repo
+              and .head_sha == $desktop and .event == "workflow_dispatch"
+              and .status == "completed" and .conclusion == "success"
+              and .display_title == ("Paired validation " + $core)' >/dev/null
 
       - name: Assert the GitHub Release matches the tag
         env:
@@ -239,6 +294,36 @@ jobs:
           fi
           echo "All artifact hashes match the release manifest."
 
+      - name: Match release assets to the successful Core CI package
+        if: ${{ inputs.scope == 'core-only' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_COMMIT: ${{ steps.resolve-tag.outputs.commit }}
+          CORE_RUN: ${{ inputs.core_ci_run }}
+          VERSION: ${{ steps.identify.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$CORE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CORE_RUN" =~ ^[1-9][0-9]*$ ]]
+          workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" --jq '.id')
+          [[ "$workflow" =~ ^[1-9][0-9]*$ ]]
+          attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CORE_RUN" |
+            jq -er --arg sha "$CORE_COMMIT" --arg repo "$GITHUB_REPOSITORY" --argjson workflow "$workflow" '
+              select(.workflow_id == $workflow and .head_repository.full_name == $repo
+                and .head_sha == $sha and .head_branch == "main"
+                and .status == "completed" and .conclusion == "success"
+                and (.event == "push" or .event == "workflow_dispatch"))
+              | .run_attempt')
+          [[ "$attempt" =~ ^[1-9][0-9]*$ ]]
+          gh run download "$CORE_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name "core-dist-$CORE_COMMIT-$attempt" --dir core-ci-package
+          [[ "$(cat core-ci-package/COMMIT)" = "$CORE_COMMIT" ]]
+          (cd core-ci-package && sha256sum --strict -c SHA256SUMS)
+          for asset in "castlearq-$VERSION-py3-none-any.whl" "castlearq-$VERSION.tar.gz"; do
+            cmp -- "core-ci-package/$asset" "dist/$asset"
+          done
+          echo "Both release assets exactly match Core CI run $CORE_RUN attempt $attempt for $CORE_COMMIT."
+
       - name: Generate release-manifest.json and SHA256SUMS
         env:
           VERSION: ${{ steps.identify.outputs.version }}
@@ -289,7 +374,7 @@ jobs:
       - name: Check out the validated tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ needs.verify.outputs.tag }}
+          ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
 

@@ -15,11 +15,15 @@
 """Focused tests for SYCL runner dispatch in execute_model (A2.6.5.11-R1)."""
 
 import unittest
+import hashlib
 from unittest.mock import patch, MagicMock
+from types import SimpleNamespace
 
 from castlearq.compatibility import CompatibilityResult, CompatibilityStatus
 from castlearq.execution import ExecutionTarget, ExecutionResult
 from castlearq.execute_model import execute_model, ExecutePreparationError
+from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, to_admission
+from castlearq.compatibility_domain import CompatibilityStatus
 from castlearq.models import ModelSpec, ArtifactSpec
 from castlearq.runtimes import RuntimeCapability, PromptInputMode
 from castlearq.runner import ModelRunner, LlamaCppRunner
@@ -53,7 +57,27 @@ def _compat(backend="SYCL"):
 
 
 def _artifact():
-    return ArtifactSpec(model_id="m1", source="h", repository="r", filename="m.gguf", format="GGUF")
+    return ArtifactSpec(
+        model_id="m1", source="h", repository="r", filename="m.gguf", format="GGUF",
+        backend="gguf", content_id=hashlib.sha256(b"dispatch fixture").hexdigest(),
+    )
+
+
+def _valid_admission():
+    """Mint through policy so dispatch tests cross the real authorization gate."""
+    from tests.evaluation_fixtures import strict_evaluation
+
+    result = EvaluateModelCompatibilityResult(
+        model_id="m1",
+        artifact=_artifact(),
+        runtime="llama.cpp CLI",
+        capability=None,
+        evaluation=strict_evaluation(),
+        integration=None,
+        status="evaluated",
+        blocking_outcome=None,
+    )
+    return to_admission(result)
 
 
 class _FakeRunner(ModelRunner):
@@ -140,7 +164,7 @@ class ExecuteModelRunnerDispatchTests(unittest.TestCase):
                     "m1",
                     "hello",
                     backend_preference="SYCL",
-                    admission=MagicMock(status="evaluated", verdict="compatible"),
+                    admission=_valid_admission(),
                     dependencies=deps,
                 )
                 builder.assert_called_once_with(capability=deps.capability_provider())
@@ -157,7 +181,7 @@ class ExecuteModelRunnerDispatchTests(unittest.TestCase):
                 "m1",
                 "hello",
                 backend_preference="SYCL",
-                admission=MagicMock(status="evaluated", verdict="compatible"),
+                admission=_valid_admission(),
                 dependencies=deps,
             )
         self.assertTrue(result.success)
@@ -173,7 +197,7 @@ class ExecuteModelRunnerDispatchTests(unittest.TestCase):
                     "m1",
                     "hello",
                     backend_preference="SYCL",
-                    admission=MagicMock(status="evaluated", verdict="compatible"),
+                    admission=_valid_admission(),
                     dependencies=deps,
                 )
 
@@ -186,7 +210,7 @@ class ExecuteModelRunnerDispatchTests(unittest.TestCase):
                     "m1",
                     "hello",
                     backend_preference="SYCL",
-                    admission=MagicMock(status="evaluated", verdict="compatible"),
+                    admission=_valid_admission(),
                     dependencies=deps,
                 )
 
@@ -196,7 +220,7 @@ class ExecuteModelRunnerDispatchTests(unittest.TestCase):
         deps, target = _make_deps("CPU", runner=fake_runner)
         with patch("castlearq.execute_model.ModelArtifactResolver") as resolver_cls:
             resolver_cls.return_value.resolve.return_value = MagicMock(model=deps.models[0], artifact=_artifact())
-            result = execute_model("m1", "hello", admission=MagicMock(status="evaluated", verdict="compatible"),
+            result = execute_model("m1", "hello", admission=_valid_admission(),
                                   dependencies=deps)
             self.assertTrue(result.success)
             self.assertTrue(len(fake_runner.calls) > 0)
@@ -213,7 +237,7 @@ class ExecuteModelRunnerDispatchTests(unittest.TestCase):
                     "m1",
                     "hello",
                     backend_preference="SYCL",
-                    admission=MagicMock(status="evaluated", verdict="compatible"),
+                    admission=_valid_admission(),
                     dependencies=deps,
                 )
 
@@ -233,9 +257,7 @@ class ExecuteModelRunnerDispatchTests(unittest.TestCase):
                         "m1",
                         "hello",
                         backend_preference="SYCL",
-                        admission=MagicMock(
-                            status="evaluated", verdict="compatible"
-                        ),
+                        admission=_valid_admission(),
                         dependencies=deps,
                     )
         self.assertIsInstance(caught.exception.__cause__, Exception)

@@ -20,6 +20,7 @@ from enum import Enum
 
 from .compatibility import CompatibilityResult, CompatibilityStatus
 from .execution import ExecutableArtifact, ExecutionTarget
+from .runtime_devices import PhysicalDeviceIdentity, RuntimeDevice
 from .runtimes import RuntimeCapability
 
 
@@ -31,6 +32,10 @@ class SelectionErrorCode(str, Enum):
     FORMAT_UNSUPPORTED = "format_unsupported"
     BACKEND_UNSUPPORTED = "backend_unsupported"
     CPU_FALLBACK_UNAVAILABLE = "cpu_fallback_unavailable"
+    DEVICE_NOT_FOUND = "device_not_found"
+    DEVICE_SELECTION_REQUIRED = "device_selection_required"
+    DEVICE_IDENTITY_UNKNOWN = "device_identity_unknown"
+    DEVICE_IDENTITY_MISMATCH = "device_identity_mismatch"
 
 
 class RuntimeSelectionError(Exception):
@@ -59,6 +64,8 @@ class RuntimeBackendSelector:
         *,
         allow_cpu_fallback: bool = False,
         requested_backend: str | None = None,
+        requested_device_id: str | None = None,
+        requested_physical_identity: PhysicalDeviceIdentity | None = None,
     ) -> RuntimeSelection:
         # B9.78: the legacy INCOMPATIBLE/UNKNOWN verdict is no longer an
         # admission gate. Strict admission already decided whether execution may
@@ -100,6 +107,52 @@ class RuntimeBackendSelector:
             recommended_backend = compatibility.recommended_backend
         
         if recommended_backend in capability.supported_backends:
+            runtime_device: RuntimeDevice | None = None
+            device_argument: str | None = None
+            if recommended_backend == "Vulkan" and capability.devices:
+                if requested_device_id is None:
+                    if len(capability.devices) != 1:
+                        raise RuntimeSelectionError(
+                            SelectionErrorCode.DEVICE_SELECTION_REQUIRED,
+                            "A Vulkan device must be selected explicitly when the runtime enumerates multiple devices",
+                        )
+                    runtime_device = capability.devices[0]
+                else:
+                    runtime_device = next(
+                        (item for item in capability.devices if item.identifier == requested_device_id),
+                        None,
+                    )
+                    if runtime_device is None:
+                        raise RuntimeSelectionError(
+                            SelectionErrorCode.DEVICE_NOT_FOUND,
+                            f"Requested Vulkan device '{requested_device_id}' is not enumerated",
+                        )
+                if requested_physical_identity is not None:
+                    actual_identity = runtime_device.physical_identity
+                    if (
+                        actual_identity is not None
+                        and actual_identity.verified
+                        and not actual_identity.matches(requested_physical_identity)
+                    ):
+                        raise RuntimeSelectionError(
+                            SelectionErrorCode.DEVICE_IDENTITY_MISMATCH,
+                            "Enumerated Vulkan device does not match the requested physical identity",
+                        )
+                device_argument = capability.backend_argument(
+                    recommended_backend, runtime_device.identifier
+                )
+            else:
+                device_argument = capability.backend_argument(recommended_backend)
+                if requested_device_id is not None:
+                    raise RuntimeSelectionError(
+                        SelectionErrorCode.DEVICE_NOT_FOUND,
+                        f"Requested device '{requested_device_id}' is not enumerated",
+                    )
+                if requested_physical_identity is not None:
+                    raise RuntimeSelectionError(
+                        SelectionErrorCode.DEVICE_IDENTITY_UNKNOWN,
+                        "Requested physical device identity cannot be verified from the available runtime evidence",
+                    )
             warnings = (
                 ("Compatibility is marginal; execution may be resource constrained.",)
                 if compatibility.status == CompatibilityStatus.MARGINAL
@@ -110,9 +163,9 @@ class RuntimeBackendSelector:
                     runtime=capability.name,
                     backend=recommended_backend,
                     requested_backend=recommended_backend,
-                    requested_device_argument=capability.backend_argument(
-                        recommended_backend
-                    ),
+                    requested_device_argument=device_argument,
+                    runtime_device=runtime_device,
+                    required_physical_identity=requested_physical_identity,
                 ),
                 warnings,
             )

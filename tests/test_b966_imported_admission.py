@@ -25,14 +25,14 @@ from castlearq.compatibility_domain import (
     CompatibilityStatus as StrictCompatibilityStatus,
 )
 from castlearq.evaluate_compatibility import (
-    _NON_BLOCKING_E2E_UNKNOWNS,
     EvaluateModelCompatibilityResult,
-    _non_blocking_unknowns,
     to_admission,
 )
+from castlearq.evaluation_policy import EvaluationOrigin
 from castlearq.hardware import CPUInfo, GPUInfo, HardwareSnapshot, MemoryInfo
 from castlearq.models import ModelSpec
 from castlearq.runtimes import BackendStatus, RuntimeStatus
+from tests.evaluation_fixtures import strict_evaluation
 
 
 def _hardware(*, ram_bytes=32 * 1024**3, vram=16 * 1024**3):
@@ -75,16 +75,19 @@ def _check(name, status):
     return CompatibilityCheck(name=name, status=status)
 
 
-def _eval_result(*, imported, unknown_names, failed_names=(),
+def _eval_result(*, origin, unknown_names, failed_names=(),
                  strict_status=StrictCompatibilityStatus.INSUFFICIENT_EVIDENCE):
-    checks = [_check(n, CheckStatus.UNKNOWN) for n in unknown_names]
-    checks += [_check(n, CheckStatus.FAILED) for n in failed_names]
-    strict = StrictCompatibilityResult(status=strict_status, checks=tuple(checks))
-    evaluation = type("E", (), {"result": strict})()
+    overrides = {name: CheckStatus.UNKNOWN for name in unknown_names}
+    overrides.update({name: CheckStatus.FAILED for name in failed_names})
+    evaluation = strict_evaluation(
+        check_overrides=overrides,
+        status_override=strict_status,
+    )
     return EvaluateModelCompatibilityResult(
         model_id="my-local-model", artifact=None, runtime="llama.cpp CLI",
         capability=None, evaluation=evaluation, integration=None,
-        status="evaluated", blocking_outcome=None, imported=imported,
+        status="evaluated", blocking_outcome=None,
+        origin=origin,
     )
 
 
@@ -93,7 +96,7 @@ class CatalogAdmissionUnchangedTests(unittest.TestCase):
 
     def test_catalog_identity_unknown_is_blocked(self):
         admission = to_admission(
-            _eval_result(imported=False, unknown_names=["artifact-model identity"])
+            _eval_result(origin=EvaluationOrigin.CATALOG, unknown_names=["artifact-model identity"])
         )
         self.assertEqual(
             admission.verdict, StrictCompatibilityStatus.INSUFFICIENT_EVIDENCE
@@ -109,15 +112,12 @@ class CatalogAdmissionUnchangedTests(unittest.TestCase):
             False,
         )
 
-    def test_non_blocking_set_for_catalog_is_unchanged(self):
-        self.assertEqual(_non_blocking_unknowns(False), _NON_BLOCKING_E2E_UNKNOWNS)
-
     def test_same_payload_differs_only_by_discriminator(self):
         catalog = to_admission(
-            _eval_result(imported=False, unknown_names=["artifact-model identity"])
+            _eval_result(origin=EvaluationOrigin.CATALOG, unknown_names=["artifact-model identity"])
         )
         imported = to_admission(
-            _eval_result(imported=True, unknown_names=["artifact-model identity"])
+            _eval_result(origin=EvaluationOrigin.LOCAL_IMPORT, unknown_names=["artifact-model identity"])
         )
         self.assertNotEqual(catalog.verdict, imported.verdict)
 
@@ -127,18 +127,18 @@ class ImportedIdentityAdmissionTests(unittest.TestCase):
 
     def test_imported_identity_unknown_is_admitted(self):
         admission = to_admission(
-            _eval_result(imported=True, unknown_names=["artifact-model identity"])
+            _eval_result(origin=EvaluationOrigin.LOCAL_IMPORT, unknown_names=["artifact-model identity"])
         )
         self.assertEqual(admission.verdict, "compatible")
 
     def test_strict_result_still_reports_insufficient_evidence(self):
-        result = _eval_result(imported=True,
+        result = _eval_result(origin=EvaluationOrigin.LOCAL_IMPORT,
                               unknown_names=["artifact-model identity"])
         self.assertIs(result.evaluation.result.status,
                       StrictCompatibilityStatus.INSUFFICIENT_EVIDENCE)
 
     def test_identity_check_is_not_promoted_to_passed(self):
-        result = _eval_result(imported=True,
+        result = _eval_result(origin=EvaluationOrigin.LOCAL_IMPORT,
                               unknown_names=["artifact-model identity"])
         statuses = {c.name: c.status for c in result.evaluation.result.checks}
         self.assertIs(statuses["artifact-model identity"], CheckStatus.UNKNOWN)
@@ -148,17 +148,17 @@ class ImportedIdentityAdmissionTests(unittest.TestCase):
         # artifact and even alongside a tolerated identity UNKNOWN.
         admission = to_admission(
             _eval_result(
-                imported=True,
+                origin=EvaluationOrigin.LOCAL_IMPORT,
                 unknown_names=["artifact-model identity"],
                 failed_names=["artifact format support"],
                 strict_status=StrictCompatibilityStatus.INCOMPATIBLE,
             )
         )
-        self.assertEqual(admission.verdict,
-                         StrictCompatibilityStatus.INCOMPATIBLE)
+        self.assertEqual(admission.verdict, "blocked")
 
-    def test_imported_set_is_a_strict_superset(self):
-        self.assertTrue(_NON_BLOCKING_E2E_UNKNOWNS < _non_blocking_unknowns(True))
+    def test_import_origin_is_explicit_and_typed(self):
+        # The origin is a typed resolver result, not a caller-provided boolean.
+        self.assertEqual(EvaluationOrigin.LOCAL_IMPORT.value, "local_import")
 
 
 class MemoryPolicyTests(unittest.TestCase):

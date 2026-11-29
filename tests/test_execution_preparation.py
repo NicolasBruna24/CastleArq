@@ -41,13 +41,27 @@ from castlearq.runtimes import (
     RuntimeStatus,
 )
 from castlearq.selection import RuntimeSelectionError, SelectionErrorCode
+from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, to_admission
+from tests.evaluation_fixtures import strict_evaluation
+
+
+def _admitting_evaluation(artifact):
+    """Complete strict evaluation that projects to an admitting admission."""
+    evaluation = strict_evaluation()
+    return EvaluateModelCompatibilityResult(
+        model_id="test-model",
+        artifact=artifact,
+        runtime="llama.cpp CLI",
+        capability=None,
+        evaluation=evaluation,
+        integration=None,
+        status="evaluated",
+        blocking_outcome=None,
+    )
 
 
 class ExecutionPreparationTests(unittest.TestCase):
     def setUp(self):
-        self.admission = EvaluationAdmission(
-            status="evaluated", verdict="compatible"
-        )
         self.model = ModelSpec(name="test model", id="test-model")
         self.artifact = ArtifactSpec(
             model_id="test-model",
@@ -55,7 +69,10 @@ class ExecutionPreparationTests(unittest.TestCase):
             repository="test/repo",
             filename="model.gguf",
             format="GGUF",
+            backend="gguf",
+            content_id="a" * 64,
         )
+        self.admission = to_admission(_admitting_evaluation(self.artifact))
         self.capability = RuntimeCapability(
             name="llama.cpp CLI",
             executable_path="/usr/bin/llama",
