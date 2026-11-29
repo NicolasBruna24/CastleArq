@@ -65,7 +65,7 @@ class AdmissionProvenanceIntegrityTests(unittest.TestCase):
         insufficient = self._insufficient()
         self.assertEqual(insufficient.verdict, "insufficient_evidence")
         # The provenance field is init=False, so replace cannot transfer it.
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex((TypeError, ValueError), r"_admission_provenance.*init=False"):
             replace(
                 insufficient,
                 verdict="compatible",
@@ -124,7 +124,7 @@ class AdmissionProvenanceIntegrityTests(unittest.TestCase):
     def test_seal_cannot_transfer_with_status_or_verdict_auxiliary_fields(self):
         source = self._compatible()
         recipient = self._insufficient()
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex((TypeError, ValueError), r"_admission_provenance.*init=False"):
             replace(
                 recipient,
                 verdict="compatible",
