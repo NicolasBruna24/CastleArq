@@ -1,4 +1,17 @@
-# CastleArq Core v0.6.2 - Changelog
+# CastleArq Core changelog
+
+## 0.7.0 · Independent Core candidate
+
+- Observed GGUF CPU and validated Intel Vulkan profiles support managed artifact identity, compatibility evaluation, strict admission and point inference.
+- Live HTTP sessions support explicit GGUF context offers, cancellation, restoration and the R1 reopening fix. Reopening requires fresh admission. Runtime metrics are available where the backend supplies them.
+- OpenVINO CPU supports cooperative cancellation and native metrics where available. OpenVINO GPU stays experimental and outside the public support scope.
+- Core recognizes `qwen35` after verified Vulkan loading on the tested, pinned llama.cpp build. The 27B artifact generated at 2048 and 4096. One practical turn at 2048 returned 503 with its cause unresolved.
+- Publish Core package documentation, offline installation instructions and an observed CPU quick start. Core includes no external runtimes or models.
+- The Core-only release verification links successful CI to the exact wheel and sdist for the tagged commit. The version is a local candidate. Desktop and Snap remain outside its distribution scope.
+
+See [installation and the CPU quick start](README.md) and [validated compatibility profiles](docs/runtime-compatibility.md).
+
+Historical entries below describe their own source and verification state.
 
 ## 0.6.2 - Unreleased
 
