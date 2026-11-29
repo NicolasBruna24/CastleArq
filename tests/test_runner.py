@@ -23,6 +23,9 @@ from pathlib import Path
 from unittest.mock import Mock
 from unittest.mock import patch
 
+import urllib.error
+import socket
+
 from castlearq.execution import (
     ExecutableArtifact,
     ExecutionErrorCode,
@@ -32,7 +35,7 @@ from castlearq.execution import (
 )
 from castlearq.models import ArtifactSpec, ArtifactState
 from castlearq.offload_evidence import SUPPORTED_RUNTIME_VERSION_LLAMA_090
-from castlearq.runner import LlamaCppRunner
+from castlearq.runner import LlamaCppRunner, _ServerResponseError
 from castlearq.runtime_devices import (
     DeviceIdentityStatus,
     PhysicalDeviceIdentity,
@@ -498,6 +501,446 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(environment, {"PATH": os.defpath})
         for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME"):
             self.assertNotIn(name, environment)
+
+
+class FakeServerProcess:
+    """Simula subprocess.Popen para los tests de modo servidor."""
+
+    def __init__(self, returncode=None):
+        self._returncode = returncode
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return self._returncode
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return None
+
+
+class LlamaServerModeTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        root = Path(self.tempdir.name)
+        self.model = root / "model.gguf"
+        self.model.write_bytes(b"model")
+        self.spec = ArtifactSpec(
+            model_id="model",
+            source="huggingface",
+            repository="owner/repo",
+            filename="model.gguf",
+            format="GGUF",
+            state=ArtifactState.VERIFIED,
+        )
+        self.artifact = ExecutableArtifact(self.spec, self.model, False, False)
+        self.capability = RuntimeCapability(
+            name="llama-server",
+            executable_path=str(root / "llama-server"),
+            version=None,
+            supported_formats=("GGUF",),
+            supported_backends=("CPU",),
+            prompt_input_modes=(PromptInputMode.ARGUMENT,),
+            supports_one_shot=True,
+            available=True,
+            is_server=True,
+            server_port=19931,
+        )
+        # Hacer ejecutable para pasar las validaciones de _validate_inputs
+        server_exe = root / "llama-server"
+        server_exe.write_text("fake server")
+        server_exe.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        self.target = ExecutionTarget("llama-server", "CPU")
+        self.request = ExecutionRequest(
+            self.spec, "hola mundo", self.target, max_tokens=10
+        )
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def _make_runner(self):
+        runner = LlamaCppRunner(self.capability)
+        return runner
+
+    def test_server_builds_correct_command(self):
+        runner = self._make_runner()
+        fake_proc = FakeServerProcess()
+        with patch(
+            "castlearq.runner.subprocess.Popen", return_value=fake_proc
+        ) as mock_popen, patch.object(
+            LlamaCppRunner, "_wait_for_server_health", return_value=True
+        ), patch.object(
+            runner, "_post_generate", return_value="texto generado"
+        ), patch.object(
+            LlamaCppRunner, "_terminate_server"
+        ):
+            runner.run(self.artifact, self.target, self.request)
+        argv = mock_popen.call_args.args[0]
+        self.assertEqual(argv[0], str(root := self.tempdir.name) + "/llama-server")
+        self.assertIn("--host", argv)
+        self.assertIn("--port", argv)
+        self.assertIn("19931", argv)
+        self.assertIn("--model", argv)
+        self.assertIn(str(self.model), argv)
+        self.assertIn("--threads", argv)
+        self.assertIn("--ctx-size", argv)
+        self.assertIn("--n-predict", argv)
+        self.assertIn("10", argv)
+
+    def test_server_generation_success(self):
+        runner = self._make_runner()
+        fake_proc = FakeServerProcess()
+        with patch(
+            "castlearq.runner.subprocess.Popen", return_value=fake_proc
+        ), patch.object(
+            LlamaCppRunner, "_wait_for_server_health", return_value=True
+        ), patch.object(
+            runner, "_post_generate", return_value="CastleArq funciona"
+        ) as mock_post, patch.object(
+            LlamaCppRunner,
+            "_terminate_server",
+            side_effect=lambda proc: proc.terminate(),
+        ) as mock_term:
+            result = runner.run(self.artifact, self.target, self.request)
+        self.assertTrue(result.success)
+        self.assertEqual(result.stdout, "CastleArq funciona")
+        self.assertTrue(result.diagnostics.terminated_normally)
+        mock_post.assert_called_once()
+        mock_term.assert_called_once()
+        self.assertTrue(fake_proc.terminated)
+
+    def test_server_health_timeout(self):
+        runner = self._make_runner()
+        fake_proc = FakeServerProcess()
+        with patch(
+            "castlearq.runner.subprocess.Popen", return_value=fake_proc
+        ), patch.object(
+            LlamaCppRunner, "_wait_for_server_health", return_value=False
+        ), patch.object(
+            runner, "_post_generate"
+        ) as mock_post, patch.object(
+            LlamaCppRunner,
+            "_terminate_server",
+            side_effect=lambda proc: proc.terminate(),
+        ) as mock_term:
+            result = runner.run(self.artifact, self.target, self.request)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error.code, ExecutionErrorCode.TIMEOUT)
+        mock_post.assert_not_called()
+        mock_term.assert_called_once()
+        self.assertTrue(fake_proc.terminated)
+
+    def test_server_generate_error(self):
+        runner = self._make_runner()
+        fake_proc = FakeServerProcess()
+        with patch(
+            "castlearq.runner.subprocess.Popen", return_value=fake_proc
+        ), patch.object(
+            LlamaCppRunner, "_wait_for_server_health", return_value=True
+        ), patch.object(
+            runner, "_post_generate", side_effect=RuntimeError("conexión caída")
+        ), patch.object(
+            LlamaCppRunner,
+            "_terminate_server",
+            side_effect=lambda proc: proc.terminate(),
+        ) as mock_term:
+            result = runner.run(self.artifact, self.target, self.request)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error.code, ExecutionErrorCode.INVALID_REQUEST)
+        mock_term.assert_called_once()
+        self.assertTrue(fake_proc.terminated)
+
+    def test_server_popen_launch_failed(self):
+        runner = self._make_runner()
+        with patch(
+            "castlearq.runner.subprocess.Popen",
+            side_effect=OSError("no se puede ejecutar"),
+        ), patch.object(
+            LlamaCppRunner, "_wait_for_server_health"
+        ) as mock_health, patch.object(
+            LlamaCppRunner, "_terminate_server"
+        ) as mock_term:
+            result = runner.run(self.artifact, self.target, self.request)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error.code, ExecutionErrorCode.LAUNCH_FAILED)
+        mock_health.assert_not_called()
+        mock_term.assert_not_called()
+
+    def test_post_generate_uses_completion_endpoint(self):
+        """La petición debe enviarse a /completion, nunca a /api/generate."""
+        runner = self._make_runner()
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"content": "ok"}'
+            @property
+            def status(self):
+                return 200
+
+        def fake_urlopen(request, *args, **kwargs):
+            captured["url"] = request.full_url
+            captured["method"] = request.method
+            captured["body"] = request.data
+            captured["headers"] = dict(request.header_items())
+            return FakeResponse()
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", side_effect=fake_urlopen
+        ):
+            texto = runner._post_generate("127.0.0.1", 19931, "prompt", 5, None)
+        self.assertEqual(texto, "ok")
+        self.assertIn("/completion", captured["url"])
+        self.assertNotIn("/api/generate", captured["url"])
+        self.assertEqual(captured["method"], "POST")
+        content_type = next(
+            (v for k, v in captured["headers"].items()
+             if k.lower() == "content-type"),
+            None,
+        )
+        self.assertEqual(content_type, "application/json")
+        import json as _json
+        payload = _json.loads(captured["body"])
+        self.assertEqual(payload["prompt"], "prompt")
+        self.assertEqual(payload["n_predict"], 5)
+
+    def test_post_generate_json_content(self):
+        """Se extrae correctamente el campo 'content' de /completion."""
+        runner = self._make_runner()
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"content": "texto generado por llama-server"}'
+            @property
+            def status(self):
+                return 200
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", return_value=FakeResponse()
+        ):
+            texto = runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(texto, "texto generado por llama-server")
+
+    def test_post_generate_malformed_json(self):
+        """Respuesta no JSON se rechaza con PROCESS_FAILED."""
+        runner = self._make_runner()
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b"no es json"
+            @property
+            def status(self):
+                return 200
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", return_value=FakeResponse()
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(
+            ctx.exception.code, ExecutionErrorCode.PROCESS_FAILED
+        )
+
+    def test_post_generate_missing_content(self):
+        """Campo 'content' ausente se rechaza con PROCESS_FAILED."""
+        runner = self._make_runner()
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"response": "deberia ignorarse"}'
+            @property
+            def status(self):
+                return 200
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", return_value=FakeResponse()
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(
+            ctx.exception.code, ExecutionErrorCode.PROCESS_FAILED
+        )
+
+    def test_post_generate_unexpected_content_type(self):
+        """Campo 'content' de tipo inesperado se rechaza con PROCESS_FAILED."""
+        runner = self._make_runner()
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"content": 12345}'
+            @property
+            def status(self):
+                return 200
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", return_value=FakeResponse()
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(
+            ctx.exception.code, ExecutionErrorCode.PROCESS_FAILED
+        )
+
+    def test_post_generate_http_400(self):
+        """HTTP 400 se mapea a INVALID_REQUEST."""
+        runner = self._make_runner()
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:19931/completion", 400, "Bad Request", {}, None
+        )
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", side_effect=error
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(
+            ctx.exception.code, ExecutionErrorCode.INVALID_REQUEST
+        )
+
+    def test_post_generate_http_404(self):
+        """HTTP 404 se mapea a PROCESS_FAILED."""
+        runner = self._make_runner()
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:19931/api/generate", 404, "Not Found", {}, None
+        )
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", side_effect=error
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(
+            ctx.exception.code, ExecutionErrorCode.PROCESS_FAILED
+        )
+
+    def test_post_generate_http_500(self):
+        """HTTP 500 se mapea a PROCESS_FAILED."""
+        runner = self._make_runner()
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:19931/completion", 500, "Internal Error", {}, None
+        )
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", side_effect=error
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(
+            ctx.exception.code, ExecutionErrorCode.PROCESS_FAILED
+        )
+
+    def test_post_generate_connection_timeout(self):
+        """Timeout de conexión se mapea a TIMEOUT."""
+        runner = self._make_runner()
+        error = urllib.error.URLError("timed out")
+        error.reason = socket.timeout()
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", side_effect=error
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(ctx.exception.code, ExecutionErrorCode.TIMEOUT)
+
+    def test_post_generate_connection_refused(self):
+        """Error de conexión se mapea a LAUNCH_FAILED."""
+        runner = self._make_runner()
+        error = urllib.error.URLError("conexión rechazada")
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", side_effect=error
+        ):
+            with self.assertRaises(_ServerResponseError) as ctx:
+                runner._post_generate("127.0.0.1", 19931, "prompt", None, None)
+        self.assertEqual(
+            ctx.exception.code, ExecutionErrorCode.LAUNCH_FAILED
+        )
+
+    def test_wait_for_server_health_success(self):
+        runner = self._make_runner()
+        fake_proc = FakeServerProcess()
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            @property
+            def status(self):
+                return 200
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen", return_value=FakeResponse()
+        ), patch(
+            "castlearq.runner.time.sleep", return_value=None
+        ):
+            ok = runner._wait_for_server_health(fake_proc, "127.0.0.1", 19931, 1.0)
+        self.assertTrue(ok)
+
+    def test_wait_for_server_health_process_died(self):
+        runner = self._make_runner()
+        fake_proc = FakeServerProcess(returncode=1)  # proceso ya terminó
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen"
+        ) as mock_urlopen, patch(
+            "castlearq.runner.time.sleep", return_value=None
+        ):
+            ok = runner._wait_for_server_health(fake_proc, "127.0.0.1", 19931, 1.0)
+        self.assertFalse(ok)
+        mock_urlopen.assert_not_called()
+
+    def test_wait_for_server_health_timeout(self):
+        runner = self._make_runner()
+        fake_proc = FakeServerProcess(returncode=None)  # proceso vive pero no responde
+
+        with patch(
+            "castlearq.runner.urllib.request.urlopen",
+            side_effect=ConnectionRefusedError("conexión rechazada"),
+        ), patch(
+            "castlearq.runner.time.sleep", return_value=None
+        ):
+            ok = runner._wait_for_server_health(fake_proc, "127.0.0.1", 19931, 0.1)
+        self.assertFalse(ok)
+
+    def test_terminate_server_graceful(self):
+        fake_proc = FakeServerProcess()
+        LlamaCppRunner._terminate_server(fake_proc)
+        self.assertTrue(fake_proc.terminated)
+
+    def test_terminate_server_kill_on_timeout(self):
+        class SlowProc:
+            def terminate(self):
+                pass
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("cmd", 1)
+            def kill(self):
+                self.killed = True
+
+        proc = SlowProc()
+        proc.killed = False
+        LlamaCppRunner._terminate_server(proc)
+        self.assertTrue(proc.killed)
 
 
 if __name__ == "__main__":

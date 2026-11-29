@@ -29,7 +29,7 @@ resolver, preflight, selector, argv or subprocess directly.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .admission import EvaluationAdmission
 from .compatibility import (
@@ -53,12 +53,14 @@ from .execution_preparation import (
     PreparationFailureError,
     detect_runtime_statuses,
     prepare_execution,
-    require_evaluation_admission,
+    validate_admission_content_binding,
 )
 from .hardware import HardwareSnapshot, detect_hardware
 from .model_catalog import get_catalog
 from .model_store import ModelStore
 from .models import ArtifactSpec, ModelSpec
+from .openvino_admission_linkage import OpenVINOAdmission
+from .openvino_resolution import OpenVINOArtifactIdentity
 from .resolver import ModelArtifactResolutionError, ModelArtifactResolver
 from .runner import ExecutionRunnerLike, LlamaCppRunner
 from .runner_factory import (
@@ -74,6 +76,9 @@ from .runtimes import (
     detect_llama_capability,
 )
 from .selection import RuntimeBackendSelector, RuntimeSelectionError
+
+if TYPE_CHECKING:
+    from .chat import ChatTurn
 
 __all__ = [
     "ChatDependencies",
@@ -205,20 +210,6 @@ def _select_runner(
         raise RunPreparationFailedError(str(error)) from error
 
 
-def _require_admission(admission: EvaluationAdmission | None) -> None:
-    """B9.78 — the mandatory strict admission gate for the run/chat path.
-
-    Mirrors ``execute_model._check_admission``: deny-only, and an absent signal
-    is a denial rather than authorization. ``blocked``, any non-``evaluated``
-    status, and any verdict outside the admitting set all deny; only
-    ``compatible`` and ``compatible_with_conditions`` admit.
-    """
-    try:
-        require_evaluation_admission(admission)
-    except AdmissionDeniedError as error:
-        raise ExecuteAdmissionDeniedError(error.message) from error
-
-
 def _preparation_backend_provider(
     detected_gpu_backends: set[str],
 ) -> list[BackendStatus]:
@@ -262,7 +253,7 @@ def prepare(
     per B9.78 decision D1-A. It can no longer refuse execution.
     """
     try:
-        return prepare_execution(
+        preparation = prepare_execution(
             model,
             artifact,
             capability,
@@ -286,6 +277,11 @@ def prepare(
             compatibility_warnings=error.compatibility_warnings,
             selection_warnings=error.selection_warnings,
         ) from error
+
+    # B9-F5: bind the admission to the concrete artifact content so an
+    # admission issued for one GGUF artifact cannot be reused with another.
+    validate_admission_content_binding(admission, artifact)
+    return preparation
 
 
 _DEFAULT_EXECUTION_TIMEOUT_SECONDS = 600.0
@@ -415,11 +411,16 @@ def open_chat_session(
     *,
     quantization: str | None = None,
     filename: str | None = None,
+    artifact_id: str | None = None,
+    content_id: str | None = None,
     dependencies: ChatDependencies | None = None,
     admission: EvaluationAdmission | None = None,
     device: str = "CPU",
     prepared_evaluation: Any | None = None,
     resolved_model_artifact: Any | None = None,
+    openvino_identity: OpenVINOArtifactIdentity | None = None,
+    openvino_admission: OpenVINOAdmission | None = None,
+    openvino_initial_turns: tuple[ChatTurn, ...] = (),
 ) -> ChatSessionOpened:
     """Resolve, prepare and launch one persistent interactive chat session.
 
@@ -429,16 +430,50 @@ def open_chat_session(
     preflight rejects the request, and :class:`ChatLaunchFailedError` when the
     runtime subprocess cannot be started. Never prints, never touches the CLI.
 
-    B9.78: ``admission`` is the strict evaluation signal and is mandatory for
-    this path. ``None`` is not authorization; it fails closed.
+    ``artifact_id`` and ``content_id`` are optional selectors that let the
+    caller pick one concrete executable artifact when several share the same
+    ``model_id``. They are optional so existing callers that do not send them
+    keep working with the previous resolution behavior.
+
+    GGUF requires strict evaluation admission. OpenVINO requires the sealed
+    OpenVINO admission and the selected artifact identity.
     """
     from .chat import ChatSessionError, start_chat_session
-    from .openvino_inference import OpenVINOInferenceService
 
     if not isinstance(device, str) or device not in {"CPU", "GPU"}:
         raise ValueError("device must be 'CPU' or 'GPU'")
 
     deps = dependencies or ChatDependencies()
+    if openvino_identity is not None or openvino_admission is not None:
+        from .chat import ChatContextLimitError, OpenVINOChatSession
+        from .openvino_inference import OpenVINOInferenceError, OpenVINOInferenceService
+        from .openvino_preparation import OpenVINOPreparationError
+
+        if openvino_identity is None or openvino_admission is None:
+            raise ExecuteAdmissionDeniedError("OpenVINO chat requires a sealed admission and identity")
+        if (
+            admission is not None or prepared_evaluation is not None
+            or resolved_model_artifact is not None
+            or openvino_identity.model_id != model_id
+            or (artifact_id is not None and openvino_identity.artifact_id != artifact_id)
+            or (content_id is not None and openvino_identity.content_id != content_id)
+            or (filename is not None and openvino_identity.filename != filename)
+        ):
+            raise RunPreparationFailedError("OpenVINO identity does not match the requested selectors")
+        store = deps.model_store if deps.model_store is not None else ModelStore()
+        try:
+            session = OpenVINOChatSession(
+                openvino_admission, openvino_identity, device=device,
+                service=OpenVINOInferenceService(store), initial_turns=openvino_initial_turns,
+            )
+        except AdmissionDeniedError as error:
+            raise ExecuteAdmissionDeniedError(error.message) from error
+        except (OpenVINOPreparationError, ChatContextLimitError) as error:
+            raise RunPreparationFailedError(str(error)) from error
+        except OpenVINOInferenceError as error:
+            raise ChatLaunchFailedError(str(error)) from error
+        return ChatSessionOpened(session=session, model_id=model_id)
+
     if prepared_evaluation is not None:
         # The API's strict evaluation flow has already resolved and prepared
         # this exact destination. Validate its sealed provenance and evidence
@@ -478,6 +513,14 @@ def open_chat_session(
             raise RunPreparationFailedError(
                 "Prepared chat evaluation is not a GGUF artifact"
             )
+        try:
+            validate_admission_content_binding(
+                prepared_evaluation.admission, destination.artifact
+            )
+        except AdmissionDeniedError as error:
+            raise ExecuteAdmissionDeniedError(
+                error.message, admission=prepared_evaluation.admission
+            ) from error
         if device == "CPU" and destination.backend != "CPU":
             raise RunPreparationFailedError(
                 "CPU backend was requested for GGUF chat, but the selected "
@@ -509,7 +552,11 @@ def open_chat_session(
         resolver = ModelArtifactResolver(store, models=models)
         try:
             resolved = resolver.resolve(
-                model_id, quantization=quantization, filename=filename
+                model_id,
+                quantization=quantization,
+                filename=filename,
+                artifact_id=artifact_id,
+                content_id=content_id,
             )
         except ModelArtifactResolutionError as error:
             message = str(error)
@@ -518,34 +565,23 @@ def open_chat_session(
             raise RunPreparationFailedError(message) from error
 
     artifact_format = (getattr(resolved.artifact, "format", None) or "").strip().lower()
-    artifact_backend = getattr(resolved.artifact, "backend", None)
-    if artifact_backend == "openvino" or artifact_format in {"openvino", "openvino ir"}:
-        try:
-            from .execution import ArtifactExecutionPreflight
-            executable_artifact = ArtifactExecutionPreflight(store).validate(resolved.artifact)
-        except Exception as error:
-            raise RunPreparationFailedError(str(error)) from error
-        preparation = None
-    else:
-        try:
-            preparation = prepare(
-                resolved.model, resolved.artifact, capability, store,
-                admission=admission,
-                requested_backend=("CPU" if device == "CPU" else None),
-            )
-        except (PreparationError, ExecuteAdmissionDeniedError) as error:
-            message = getattr(error, "message", None) or str(error)
-            raise RunPreparationFailedError(
-                message, warnings=getattr(error, "warnings", ())
-            ) from error
-        executable_artifact = preparation.executable_artifact
+    if getattr(resolved.artifact, "backend", None) == "openvino" or artifact_format in {"openvino", "openvino ir"}:
+        raise ExecuteAdmissionDeniedError("OpenVINO chat requires a sealed admission and identity")
+    try:
+        preparation = prepare(
+            resolved.model, resolved.artifact, capability, store,
+            admission=admission,
+            requested_backend=("CPU" if device == "CPU" else None),
+        )
+    except (PreparationError, ExecuteAdmissionDeniedError) as error:
+        message = getattr(error, "message", None) or str(error)
+        raise RunPreparationFailedError(
+            message, warnings=getattr(error, "warnings", ())
+        ) from error
+    executable_artifact = preparation.executable_artifact
 
     backend = executable_artifact.artifact.backend
     if backend == "gguf" or artifact_format == "gguf":
-        if preparation is None:
-            raise RunPreparationFailedError(
-                "GGUF chat preparation did not produce an execution target"
-            )
         if device == "CPU" and preparation.target.backend != "CPU":
             raise RunPreparationFailedError(
                 "CPU backend was requested for GGUF chat, but the selected "
@@ -559,30 +595,6 @@ def open_chat_session(
                 preparation.target,
             )
         except ChatSessionError as error:
-            raise ChatLaunchFailedError(str(error)) from error
-        return ChatSessionOpened(
-            session=session,
-            model_id=resolved.model.model_id,
-            warnings=getattr(preparation, "selection_warnings", ()),
-        )
-    if backend == "openvino":
-        service = OpenVINOInferenceService(store)
-        try:
-            model_dir = executable_artifact.path.parent
-            spec = resolved.artifact
-            service._validate_artifact_files(model_dir, spec)
-            service._validate_integrated_tokenizer(model_dir, spec)
-            from .chat import OpenVINOChatSession
-            session = OpenVINOChatSession(
-                executable_artifact.path.parent / "manifest.json",
-                device=device,
-                service=service,
-            )
-        except Exception as error:
-            try:
-                service.close()
-            except Exception:
-                pass
             raise ChatLaunchFailedError(str(error)) from error
         return ChatSessionOpened(
             session=session,

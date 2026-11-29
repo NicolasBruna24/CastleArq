@@ -64,9 +64,9 @@ from castlearq.runtimes import BackendStatus, PromptInputMode, RuntimeCapability
 from castlearq.selection import RuntimeBackendSelector
 
 
-def _valid_admission():
+def _valid_admission(artifact):
     """Mint admission through the real policy path for this boundary test."""
-    return to_admission(evaluated_result("test-model"))
+    return to_admission(evaluated_result(artifact.model_id, artifact=artifact))
 
 # Files allowed to name the Execute composition function. Every other file in
 # ``castlearq/`` must stay unaware of it: B9.22 established the composition
@@ -356,9 +356,11 @@ class ComposedFeedTests(unittest.TestCase):
             repository="owner/repository",
             filename="model.Q4_K_M.gguf",
             format="GGUF",
+            backend="gguf",
             quantization="Q4_K_M",
             size_bytes=len(self.content),
             sha256=hashlib.sha256(self.content).hexdigest(),
+            content_id=hashlib.sha256(self.content).hexdigest(),
             # B9.41: discovery default — the manifest never persists `state`;
             # the pipeline derives the local state from the filesystem.
             state=ArtifactState.NOT_DOWNLOADED,
@@ -420,7 +422,7 @@ class ComposedFeedTests(unittest.TestCase):
                     dependencies=deps,
                     # B9.78: admission is the mandatory gate on the composed
                     # pipeline, exactly as every production caller supplies it.
-                    admission=_valid_admission(),
+                    admission=_valid_admission(self.artifact),
                 )
 
         # No process was spawned anywhere in the composed pipeline.

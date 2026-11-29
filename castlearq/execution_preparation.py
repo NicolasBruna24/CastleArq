@@ -49,6 +49,7 @@ __all__ = [
     "detect_runtime_statuses",
     "prepare_execution",
     "require_evaluation_admission",
+    "validate_admission_content_binding",
 ]
 
 
@@ -153,10 +154,9 @@ def require_evaluation_admission(
             "Execution denied: no evaluation admission was supplied; "
             "deny-by-default applies"
         )
-    # The per-instance seal must belong to this exact object and bind the
-    # values emitted by policy. Reusing a seal from another admission fails,
-    # even when its status/verdict happen to match.
-    provenance = getattr(admission, "_admission_provenance", None)
+    provenance = (
+        admission._admission_provenance if type(admission) is EvaluationAdmission else None
+    )
     if (
         type(provenance) is not _AdmissionProvenance
         or not provenance.belongs_to(admission)
@@ -165,33 +165,103 @@ def require_evaluation_admission(
             "Execution denied: admission was not issued by the authorized "
             "evaluation flow; deny-by-default applies"
         )
-    current_status = getattr(admission, "status", None)
-    current_verdict = getattr(admission, "verdict", None)
     if (
-        type(current_status) is not type(provenance.status)
-        or current_status != provenance.status
-        or type(current_verdict) is not type(provenance.verdict)
-        or current_verdict != provenance.verdict
+        type(admission.status) is not type(provenance.status)
+        or admission.status != provenance.status
+        or type(admission.verdict) is not type(provenance.verdict)
+        or admission.verdict != provenance.verdict
+        or type(admission.content_id) is not type(provenance.content_id)
+        or admission.content_id != provenance.content_id
     ):
         raise AdmissionDeniedError(
             "Execution denied: admission fields do not match the issued "
             "evaluation decision; deny-by-default applies"
         )
-    status = str(getattr(admission, "status", "")).strip().lower()
-    if status != "evaluated":
+    if admission.status != "evaluated":
         raise AdmissionDeniedError(
             "Execution denied: evaluation did not produce an evaluated "
-            f"outcome (status={status!r})"
+            f"outcome (status={admission.status!r})"
         )
-    verdict = getattr(admission, "verdict", None)
-    value = getattr(verdict, "value", verdict)
-    normalized = str(value or "").strip().lower().replace("-", "_")
-    if normalized in {"compatible", "compatible_with_conditions"}:
+    if admission.verdict not in ("compatible", "compatible_with_conditions"):
+        raise AdmissionDeniedError(
+            "Execution denied by evaluation admission; deny-by-default applies "
+            f"(verdict={admission.verdict or 'missing'!r})"
+        )
+
+
+def validate_admission_content_binding(
+    admission: EvaluationAdmission | None,
+    artifact: ArtifactSpec | None,
+) -> None:
+    """Verify that an admission is bound to the concrete artifact content.
+
+    For GGUF artifacts, an admission must carry a ``content_id`` that matches
+    the artifact's ``content_id``. This prevents reusing an admission issued
+    for one artifact with a different artifact, even if the other artifact has
+    its own valid hash.
+
+    Rules:
+    - ``admission.content_id is not None`` and ``artifact.content_id is not None``:
+      they must be equal (for GGUF), else the admission is for different content.
+    - ``admission.content_id is not None`` and ``artifact.content_id is None``:
+      the admission was issued for specific content but the artifact has none;
+      binding cannot be verified → deny.
+    - ``admission.content_id is None`` and the artifact is GGUF:
+      the admission carries no content binding for GGUF → deny.
+    - Non-GGUF artifacts: content_id mismatch is not a binding violation
+      (existing behavior preserved).
+    """
+    if admission is None or artifact is None:
         return
-    raise AdmissionDeniedError(
-        "Execution denied by evaluation admission; deny-by-default applies "
-        f"(verdict={normalized or 'missing'!r})"
-    )
+
+    admission_content_id = admission.content_id
+    artifact_content_id = getattr(artifact, "content_id", None)
+    artifact_format = (getattr(artifact, "format", None) or "").strip().lower()
+    is_gguf = artifact_format == "gguf"
+    artifact_backend = getattr(artifact, "backend", None)
+
+    if artifact_backend == "gguf" and not is_gguf:
+        raise AdmissionDeniedError(
+            "GGUF backend requires GGUF format to verify artifact content"
+        )
+
+    if admission_content_id is not None:
+        if artifact_content_id is None:
+            raise AdmissionDeniedError(
+                "Admission is bound to content_id "
+                f"{admission_content_id!r} but the artifact declares no "
+                "content_id: content binding cannot be verified"
+            )
+        if is_gguf:
+            # Consistency check: backend must be "gguf" when format declares
+            # GGUF. backend is the execution engine, format is the physical
+            # identity. If they disagree, fail closed.
+            if artifact_backend is None:
+                # backend=None means "unspecified execution engine".
+                # A GGUF artifact with no execution backend cannot be
+                # physically evaluated, so fail closed.
+                raise AdmissionDeniedError(
+                    "GGUF content identity declared but backend is unspecified: "
+                    "cannot verify artifact content"
+                )
+            if artifact_backend != "gguf":
+                raise AdmissionDeniedError(
+                    "GGUF format declared but backend is not 'gguf': "
+                    f"backend={artifact_backend!r}, format={artifact_format!r}; "
+                    "content binding cannot be verified"
+                )
+            # Verificar que el content_id del admission coincide con el del
+            # artefacto, ya que el formato es GGUF.
+            if admission_content_id.lower() != artifact_content_id.lower():
+                raise AdmissionDeniedError(
+                    "Admission content_id does not match the artifact content_id: "
+                    f"admission={admission_content_id!r}, artifact={artifact_content_id!r}"
+                )
+    elif is_gguf:
+        raise AdmissionDeniedError(
+            "Admission carries no content_id binding for a GGUF artifact: "
+            "content binding cannot be verified"
+        )
 
 
 def prepare_execution(

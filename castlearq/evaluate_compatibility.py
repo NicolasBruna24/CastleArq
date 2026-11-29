@@ -16,7 +16,8 @@ projection, reconciliation, evaluation, decision or execution.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from .compatibility_knowledge import KnowledgeRegistry, KnowledgeScope
 from .evaluation_policy import EvaluationOrigin, EvaluationPolicyConfig
 from .evaluation_composition import compose_evaluation
 from .evaluation_pipeline import StrictEvaluation
+from .gguf_evaluation import GGUEvaluationError, evaluate_gguf_artifact
 from .gguf_reader import (
     GGUFArchitectureEvidence,
     GGUFReadError,
@@ -39,7 +41,12 @@ from .observation_knowledge import IntegrationResult
 from .resolver import ModelArtifactResolutionError, ModelArtifactResolver
 from .runtime_artifact_evidence import RuntimeArtifactEvidence
 from .runtime_backend_evidence import RuntimeBackendEvidence
-from .runtime_artifact_observer import RuntimeArtifactObserver
+from .runtime_artifact_observer import (
+    GGUFLoadTarget,
+    RuntimeArtifactObserver,
+    RuntimeObservationError,
+    VerifiedGGUFLoad,
+)
 from .resolver import ResolvedModelArtifact
 from .runtime_devices import RuntimeDevice
 from .runtimes import detect_llama_capability
@@ -66,7 +73,9 @@ class EvaluateCompatibilityDependencies:
     integrate_fn: Callable[[], IntegrationResult] | None = None
     evaluate_fn: Callable[..., StrictEvaluation] | None = None
     evidence_reader: Callable[[Path], GGUFArchitectureEvidence] | None = None
-    runtime_artifact_evidence_producer: Callable[..., RuntimeArtifactEvidence] | None = None
+    runtime_artifact_evidence_producer: (
+        Callable[..., RuntimeArtifactEvidence | VerifiedGGUFLoad | None] | None
+    ) = None
     runtime_artifact_device: str | None = None
     runtime_device: RuntimeDevice | None = None
     runtime_backend_evidence: RuntimeBackendEvidence | None = None
@@ -92,6 +101,7 @@ class EvaluateModelCompatibilityResult:
     # public request parameter. It scopes policy without asserting identity.
     origin: EvaluationOrigin = EvaluationOrigin.CATALOG
     runtime_artifact_evidence: RuntimeArtifactEvidence | None = None
+    verified_load: VerifiedGGUFLoad | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.origin, EvaluationOrigin):
@@ -139,6 +149,64 @@ def _blocked(
         blocking_outcome=outcome,
         origin=EvaluationOrigin.CATALOG,
     )
+
+
+def _observe_runtime_artifact(
+    deps: EvaluateCompatibilityDependencies,
+    capability: RuntimeIdentity,
+    artifact: ArtifactSpec,
+    artifact_path: Path | None,
+    backend: str | None,
+    architecture_evidence: GGUFArchitectureEvidence,
+) -> RuntimeArtifactEvidence | None:
+    if not deps.observe_runtime_artifact:
+        return None
+
+    producer = deps.runtime_artifact_evidence_producer
+    if producer is None:
+        # The built-in observer uses the llama CLI contract, not HTTP.
+        if getattr(capability, "is_server", False) is True:
+            return None
+        producer = RuntimeArtifactObserver().observe
+
+    executable_path = getattr(capability, "executable_path", None)
+    device = deps.runtime_artifact_device
+    if device is None and backend is not None:
+        device = getattr(capability, "backend_argument", lambda _: None)(backend)
+    observation_arguments = dict(
+        executable_path=executable_path,
+        runtime_identity=executable_path or capability.name,
+        runtime_version=getattr(capability, "version", None),
+        artifact_path=artifact_path,
+        artifact_reference=artifact.artifact_id,
+        artifact_format=artifact.format,
+        artifact_architecture=architecture_evidence.architecture_raw,
+        device=device,
+    )
+    if deps.runtime_device is not None:
+        observation_arguments["expected_device"] = deps.runtime_device
+    return producer(**observation_arguments)
+
+
+def _observe_gguf_load(
+    deps: EvaluateCompatibilityDependencies,
+    capability: RuntimeIdentity,
+    target: GGUFLoadTarget,
+) -> RuntimeArtifactEvidence | VerifiedGGUFLoad | None:
+    if deps.runtime_artifact_evidence_producer is not None:
+        return deps.runtime_artifact_evidence_producer(target=target)
+    # The built-in observer uses the CLI protocol.
+    if getattr(capability, "is_server", False) is True:
+        return None
+    if target.runtime_family != "llama.cpp" or target.backend not in ("cpu", "vulkan"):
+        return None
+    if target.backend == "vulkan" and (
+        target.requested_device is None
+        or target.requested_device.physical_identity is None
+        or not target.requested_device.physical_identity.verified
+    ):
+        return None
+    return RuntimeArtifactObserver().observe_verified_gguf(target)
 
 
 def evaluate_model_compatibility(
@@ -210,6 +278,88 @@ def evaluate_model_compatibility(
         registry = deps.registry
     else:
         registry = INITIAL_KNOWLEDGE_REGISTRY
+
+    # --- B9-F2: integridad física y evaluación dinámica GGUF antes de B9.10 ---
+    # Para artefactos GGUF, se verifica SHA-256 frente a content_id y se lee
+    # la evidencia física de arquitectura mediante evaluate_gguf_artifact(),
+    # antes de aplicar la política de admisión. Si la integridad no se verifica
+    # (falta de content_id, hash incorrecto, archivo ausente o GGUF inválido),
+    # se falla de forma cerrada sin llegar a aplicar B9.10.
+    # Match the format comparison used by validate_admission_content_binding.
+    # Keep the declared format on the artifact for the strict evaluation.
+    is_gguf = (resolved.artifact.format or "").strip().lower() == "gguf"
+    if is_gguf:
+        try:
+            gguf_eval = evaluate_gguf_artifact(
+                resolved,
+                registry,
+                capability,
+                backend=backend,
+                required_capabilities=tuple(required_capabilities),
+                scope=scope,
+                observe_artifact=partial(_observe_gguf_load, deps, capability)
+                if deps.observe_runtime_artifact else None,
+                runtime_artifact_device=deps.runtime_artifact_device,
+                runtime_device=deps.runtime_device,
+                runtime_backend_evidence=deps.runtime_backend_evidence,
+            )
+        except (GGUEvaluationError, RuntimeObservationError, OSError) as error:
+            return _blocked(
+                resolved.model.model_id,
+                str(error),
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        if not gguf_eval.integrity_verified:
+            return _blocked(
+                resolved.model.model_id,
+                "Integrity verification failed: no content_id or hash mismatch",
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        # Ruta GGUF completa: integración, evidencia y devolución anticipada.
+        if deps.integrate_fn is not None:
+            integrate_fn = deps.integrate_fn
+        else:
+            integrate_fn = compose_and_integrate
+        try:
+            integration = integrate_fn()
+        except Exception as error:
+            return _blocked(
+                resolved.model.model_id,
+                "Integration failed: " + str(error),
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        if type(integration) is not IntegrationResult:
+            return _blocked(
+                resolved.model.model_id,
+                "Integration did not return an IntegrationResult",
+                artifact=resolved.artifact,
+                runtime=capability.name,
+                capability=capability,
+            )
+        return EvaluateModelCompatibilityResult(
+            model_id=resolved.model.model_id,
+            artifact=resolved.artifact,
+            runtime=capability.name,
+            capability=capability,
+            evaluation=gguf_eval.evaluation,
+            integration=integration,
+            status="evaluated",
+            blocking_outcome=None,
+            origin=(
+                EvaluationOrigin.LOCAL_IMPORT
+                if resolved.imported
+                else EvaluationOrigin.CATALOG
+            ),
+            runtime_artifact_evidence=gguf_eval.runtime_artifact_evidence,
+            verified_load=gguf_eval.verified_load,
+        )
+    # Ruta no-GGUF: determinar integrate_fn y continuar con el flujo existente.
     if deps.integrate_fn is not None:
         integrate_fn = deps.integrate_fn
     else:
@@ -240,32 +390,9 @@ def evaluate_model_compatibility(
     # may forbid any physical runtime observation. When disabled the observer
     # is neither instantiated nor invoked; the evaluation receives ``None`` --
     # absence of evidence, never a positive claim.
-    runtime_artifact_evidence: RuntimeArtifactEvidence | None = None
-    if deps.observe_runtime_artifact:
-        producer: Any = deps.runtime_artifact_evidence_producer
-        if producer is None:
-            producer = RuntimeArtifactObserver().observe
-        observation_arguments = dict(
-            executable_path=getattr(capability, "executable_path", None),
-            runtime_identity=getattr(capability, "executable_path", None) or capability.name,
-            runtime_version=getattr(capability, "version", None),
-            artifact_path=artifact_path,
-            artifact_reference=resolved.artifact.artifact_id,
-            artifact_format=resolved.artifact.format,
-            artifact_architecture=architecture_evidence.architecture_raw,
-            device=(
-                deps.runtime_artifact_device
-                if deps.runtime_artifact_device is not None
-                else (
-                    getattr(capability, "backend_argument", lambda _: None)(backend)
-                    if backend is not None
-                    else None
-                )
-            ),
-        )
-        if deps.runtime_device is not None:
-            observation_arguments["expected_device"] = deps.runtime_device
-        runtime_artifact_evidence = producer(**observation_arguments)
+    runtime_artifact_evidence = _observe_runtime_artifact(
+        deps, capability, resolved.artifact, artifact_path, backend, architecture_evidence
+    )
     try:
         integration = integrate_fn()
     except Exception as error:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import struct
+from subprocess import CompletedProcess
 
 from castlearq.compatibility_domain import (
     CheckStatus,
@@ -29,6 +31,26 @@ from castlearq.model_domain import (
     ModelQuantization,
     QuantizationStatus,
 )
+from castlearq.runtime_artifact_observer import RuntimeArtifactObserver
+
+
+def gguf_header(*architectures):
+    def string(value):
+        raw = value.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    return b"GGUF" + struct.pack("<IQQ", 3, 0, len(architectures)) + b"".join(
+        string("general.architecture") + struct.pack("<I", 8) + string(arch)
+        for arch in architectures
+    )
+
+
+def controlled_gguf_load(*, log: str = "model loaded", returncode: int = 0):
+    """Use the production issuer with a simulated CLI process result."""
+    def run(argv, **kwargs):
+        return CompletedProcess(argv, returncode, b"", log.encode())
+
+    return RuntimeArtifactObserver(run_process=run).observe_verified_gguf
 
 
 def strict_evaluation(
@@ -120,6 +142,7 @@ def evaluated_result(
     check_overrides: dict[str, CheckStatus] | None = None,
     conditions: tuple = (),
     origin=None,
+    artifact=None,
 ):
     """Build the application result consumed by the real policy/admission path."""
     from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult
@@ -127,7 +150,7 @@ def evaluated_result(
 
     return EvaluateModelCompatibilityResult(
         model_id=model_id,
-        artifact=None,
+        artifact=artifact,
         runtime="llama.cpp CLI",
         capability=None,
         evaluation=strict_evaluation(

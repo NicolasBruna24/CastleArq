@@ -155,6 +155,7 @@ def build_fixture(
         repository=None,
         filename=filename if filename is not None else f"{label}.gguf",
         format=artifact_format,
+        backend="gguf" if artifact_format.lower() == "gguf" else None,
         quantization=quantization,
         size_bytes=size_bytes,
         sha256=sha256,
@@ -374,7 +375,7 @@ class ListJsonTests(unittest.TestCase):
         self.assertEqual(artifacts["b9763-alpha"]["format"], "gguf")
         self.assertEqual(artifacts["b9763-openvino"]["format"], "OpenVINO IR")
         self.assertEqual(artifacts["b9763-alpha"]["filename"], "b9763-alpha-Q8_0.gguf")
-        self.assertIsNone(artifacts["b9763-alpha"]["backend"])
+        self.assertEqual(artifacts["b9763-alpha"]["backend"], "gguf")
         self.assertEqual(
             artifacts["b9763-alpha"]["quantization"],
             {"value": None, "status": "unknown", "reason": "not_observed"},

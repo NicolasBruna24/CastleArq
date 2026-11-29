@@ -59,6 +59,7 @@ def artifact(**overrides) -> ArtifactSpec:
         "repository": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
         "filename": FILENAME,
         "format": "GGUF",
+        "backend": "gguf",
         "quantization": "Q4_K_M",
     }
     values.update(overrides)

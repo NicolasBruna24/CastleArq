@@ -129,7 +129,9 @@ def apply_policy_to_admission(
     else:  # DecisionVerdict.ESCALATE
         final_verdict = "insufficient_evidence"
 
-    admission = _mint_admission("evaluated", final_verdict)
+    admission = _mint_admission(
+        "evaluated", final_verdict, content_id=getattr(result, "artifact", None) and result.artifact.content_id
+    )
 
     diagnostics = PolicyDiagnostics(
         policy_id=decision.policy_id,
@@ -142,6 +144,11 @@ def apply_policy_to_admission(
     )
 
 
-def _mint_admission(status: str, verdict: str | None) -> EvaluationAdmission:
-    """Mint an admission with the internal evaluation-flow provenance."""
-    return _issue_evaluation_admission(status, verdict)
+def _mint_admission(
+    status: str, verdict: str | None, content_id: str | None = None
+) -> EvaluationAdmission:
+    """Mint an admission with the internal evaluation-flow provenance.
+
+    ``content_id`` binds the admission to the concrete evaluated content.
+    """
+    return _issue_evaluation_admission(status, verdict, content_id=content_id)

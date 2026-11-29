@@ -18,11 +18,14 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from .api import serve
+from .api import APIConfigurationError, serve
+from .runtime_artifact_observer import LlamaServerLoadObserver, RuntimeObservationError, ServerVulkanTarget
 from .run_service import (
     ChatDependencies,
     ChatLaunchFailedError,
@@ -3235,6 +3238,11 @@ def serve_command(
     host: str | None = None,
     port: int | None = None,
     model_store: ModelStore | None = None,
+    *,
+    llama_server: str | None = None,
+    llama_server_sha256: str | None = None,
+    observed_content_id: str | None = None,
+    observed_vulkan: list[str] | None = None,
 ) -> int:
     """Start the HTTP API server (loopback-only).
 
@@ -3267,11 +3275,36 @@ def serve_command(
     uses it for listing, resolution and evaluation. HTTP execution keeps its
     own ratified composition (B9.52), which B9.74 does not touch.
     """
-    return serve(
-        host=host or "127.0.0.1",
-        port=8000 if port is None else port,
-        model_store=model_store,
-    )
+    host = host or "127.0.0.1"
+    port = 8000 if port is None else port
+    if all(value is None for value in (llama_server, llama_server_sha256, observed_content_id, observed_vulkan)):
+        return serve(host=host, port=port, model_store=model_store)
+
+    if not llama_server or not llama_server_sha256 or not observed_content_id:
+        print("serve requires --llama-server, --llama-server-sha256 and --observed-content-id together", file=sys.stderr)
+        return 2
+    if not all(re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+               for digest in (llama_server_sha256, observed_content_id)):
+        print("serve requires SHA-256 hex digests for --llama-server-sha256 and --observed-content-id", file=sys.stderr)
+        return 2
+    try:
+        observer_options = {}
+        if observed_vulkan is not None:
+            device, pci, icd, plugin_sha256 = observed_vulkan
+            observer_options["vulkan_target"] = ServerVulkanTarget(device, pci, Path(icd), plugin_sha256)
+        context_max = os.environ.get("CASTLEARQ_CHAT_CONTEXT_MAX")
+        if context_max is not None:
+            if not re.fullmatch(r"[0-9]{1,10}", context_max):
+                raise ValueError("CASTLEARQ_CHAT_CONTEXT_MAX must be an integer token count")
+            observer_options["chat_context_max"] = int(context_max)
+        observer = LlamaServerLoadObserver(llama_server, llama_server_sha256, **observer_options)
+        return serve(
+            host=host, port=port, model_store=model_store,
+            server_load_observer=observer, observed_content_id=observed_content_id.lower(),
+        )
+    except (RuntimeObservationError, APIConfigurationError, OSError, ValueError) as error:
+        print(f"Cannot start configured serve: {error}", file=sys.stderr)
+        return 2
 
 
 def store_command(
@@ -3518,6 +3551,13 @@ def main() -> int:
         "--port",
         type=int,
         help="TCP port for serve (default 8000)",
+    )
+    parser.add_argument("--llama-server", help="absolute path to the observed llama-server executable for serve")
+    parser.add_argument("--llama-server-sha256", help="expected SHA-256 of --llama-server")
+    parser.add_argument("--observed-content-id", help="GGUF SHA-256 eligible for observed execution in serve")
+    parser.add_argument(
+        "--observed-vulkan", nargs=4, metavar=("DEVICE", "PCI", "ICD", "PLUGIN_SHA256"),
+        help="configure a single verified Vulkan target for observed /v1/run",
     )
     parser.add_argument(
         "--quantization",
@@ -3788,9 +3828,9 @@ def main() -> int:
             validate_execution_timeout(args.timeout)
         except ValueError as error:
             parser.error(str(error))
-    for flag in ("host", "port"):
+    for flag in ("host", "port", "llama_server", "llama_server_sha256", "observed_content_id"):
         if getattr(args, flag) is not None and args.command != "serve":
-            parser.error(f"--{flag} is not valid for command '{args.command}'")
+            parser.error(f"--{flag.replace('_', '-')} is not valid for command '{args.command}'")
     # B9.99 (B3): the admitted-model options belong to the admitted command
     # only. Dashes in argparse map to underscores in `args`.
     for flag in (
@@ -3994,7 +4034,10 @@ def main() -> int:
         )
     elif args.command == "serve":
         return serve_command(
-            host=args.host, port=args.port, model_store=model_store
+            host=args.host, port=args.port, model_store=model_store,
+            llama_server=args.llama_server, llama_server_sha256=args.llama_server_sha256,
+            observed_content_id=args.observed_content_id,
+            observed_vulkan=args.observed_vulkan,
         )
     elif args.command == "admitted":
         return _admitted_command(

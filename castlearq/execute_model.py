@@ -58,6 +58,7 @@ from .execution_preparation import (
     PreparationFailureError,
     resolve_execution_target,
     require_evaluation_admission,
+    validate_admission_content_binding,
 )
 from .hardware import HardwareSnapshot, detect_hardware
 from .model_catalog import get_catalog
@@ -69,6 +70,7 @@ from .runner_factory import (
     RunnerFactoryError,
     create_runner,
 )
+from .runtime_artifact_observer import RuntimeObservationError, VerifiedGGUFLoad
 from .runtimes import (
     BackendStatus,
     RuntimeCapability,
@@ -445,6 +447,8 @@ def resolve_execution_destination(
     *,
     quantization: str | None = None,
     filename: str | None = None,
+    artifact_id: str | None = None,
+    content_id: str | None = None,
     backend_preference: str | None = None,
     requested_device_id: str | None = None,
     requested_physical_identity: PhysicalDeviceIdentity | None = None,
@@ -470,7 +474,11 @@ def resolve_execution_destination(
         resolver = ModelArtifactResolver(store, models=models)
         try:
             resolved = resolver.resolve(
-                model_id, quantization=quantization, filename=filename
+                model_id,
+                quantization=quantization,
+                filename=filename,
+                artifact_id=artifact_id,
+                content_id=content_id,
             )
         except ModelArtifactResolutionError as error:
             raise ExecutionDestinationError(
@@ -478,17 +486,40 @@ def resolve_execution_destination(
             ) from error
         except Exception as error:
             raise ExecutePreparationError(str(error)) from error
-    elif (
-        model_id not in {resolved.model.model_id, resolved.artifact.model_id}
-        or (filename is not None and filename != resolved.artifact.filename)
-        or (
+    else:
+        # Validate the pre-resolved artifact against the request. When an
+        # explicit artifact_id/content_id was used, the resolved artifact's
+        # identifiers take precedence over filename/quantization selectors.
+        if model_id not in {resolved.model.model_id, resolved.artifact.model_id}:
+            raise ExecutePreparationError(
+                "Resolved artifact does not match the requested model"
+            )
+        if artifact_id is not None and resolved.artifact.artifact_id != artifact_id:
+            raise ExecutePreparationError(
+                "Resolved artifact does not match the requested artifact_id"
+            )
+        if content_id is not None and resolved.artifact.content_id != content_id:
+            raise ExecutePreparationError(
+                "Resolved artifact does not match the requested content_id"
+            )
+        if (
+            filename is not None
+            and artifact_id is None
+            and content_id is None
+            and filename != resolved.artifact.filename
+        ):
+            raise ExecutePreparationError(
+                "Resolved artifact does not match the requested filename"
+            )
+        if (
             quantization is not None
+            and artifact_id is None
+            and content_id is None
             and quantization != resolved.artifact.quantization
-        )
-    ):
-        raise ExecutePreparationError(
-            "Resolved artifact does not match the requested model selectors"
-        )
+        ):
+            raise ExecutePreparationError(
+                "Resolved artifact does not match the requested quantization"
+            )
 
     if resolved.imported and resolved.path is None:
         raise ExecutePreparationError(
@@ -791,8 +822,8 @@ def execute_model(
         )
     elif (
         destination.requested_model_id != model_id
-        or destination.quantization != quantization
-        or destination.filename != filename
+        or (quantization is not None and destination.quantization != quantization)
+        or (filename is not None and destination.filename != filename)
     ):
         raise ExecutePreparationError(
             "Resolved destination does not belong to this model request"
@@ -840,6 +871,11 @@ def execute_model(
                 "Requested physical device identity is not verified by the evaluated destination"
             )
 
+    # B9-F5: bind the admission to the concrete artifact content so a GGUF
+    # admission cannot be reused with a different artifact, even when the
+    # other artifact has its own valid hash.
+    validate_admission_content_binding(admission, destination.artifact)
+
     if prepared_evaluation is not None:
         store = deps.model_store if deps.model_store is not None else ModelStore()
         try:
@@ -883,7 +919,23 @@ def execute_model(
         preparation,
         require_capability_identity=prepared_evaluation is not None,
     )
-    result = runner.run(executable_artifact, target, request)
+    if capability.is_server:
+        evaluation = prepared_evaluation.evaluation if prepared_evaluation is not None else None
+        receipt = getattr(evaluation, "verified_load", None)
+        if type(receipt) is not VerifiedGGUFLoad:
+            raise ExecutePreparationError("Execution requires the server observed during evaluation")
+        try:
+            evidence = receipt.evidence_for(receipt.target)
+        except (RuntimeObservationError, OSError) as error:
+            raise ExecutePreparationError(str(error)) from error
+        if evidence is not evaluation.runtime_artifact_evidence:
+            raise ExecutePreparationError("Observed server evidence does not match the prepared evaluation")
+        try:
+            result = runner.run_observed_server(executable_artifact, target, request, receipt)
+        except RuntimeObservationError as error:
+            raise ExecutePreparationError(str(error)) from error
+    else:
+        result = runner.run(executable_artifact, target, request)
     if not warnings:
         return result
     return ExecutionResult(

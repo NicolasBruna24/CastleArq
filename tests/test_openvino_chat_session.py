@@ -1,284 +1,446 @@
+import hashlib
+import json
 import threading
-import unittest
-from unittest.mock import Mock
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
-from castlearq.chat import ChatSessionClosedError, ChatSessionConfigError, OpenVINOChatSession
+import pytest
+
+from castlearq import openvino_compatibility
+from castlearq.chat import (
+    ChatContextLimitError,
+    ChatProcessError,
+    ChatSessionClosedError,
+    ChatSessionState,
+    ChatTokenLimitError,
+    OpenVINOChatAuthorizationError,
+)
+from castlearq.conversion import OpenVINOImportService
+from castlearq.execute_model import ExecuteAdmissionDeniedError
+from castlearq.model_store import ModelStore
+from castlearq.openvino_admission import apply_openvino_policy_to_admission
+from castlearq.openvino_inference import OpenVINOInferenceService
+from castlearq.openvino_resolution import resolve_openvino_artifact
+from castlearq.run_service import (
+    ChatDependencies,
+    ChatLaunchFailedError,
+    RunPreparationFailedError,
+    open_chat_session,
+)
+from castlearq.runtime_artifact_evidence import ArtifactObservation, RuntimeArtifactEvidence
 
 
-class FakeService:
+MODEL_ID = "fixture-openvino-chat"
+
+
+class NativeChatHistory:
     def __init__(self):
+        self.messages = []
+
+    def append(self, message):
+        self.messages.append(message.copy())
+
+
+class NativePipeline:
+    def __init__(self, directory, device, native):
+        self.directory = Path(directory)
+        self.device = device
+        self.native = native
         self.calls = []
-        self.close_calls = 0
 
-    def generate(self, manifest_path, prompt, *, device="CPU", max_new_tokens=8):
-        self.calls.append((str(manifest_path), prompt, device, max_new_tokens))
-        return Mock(text=f"reply to: {prompt.splitlines()[-1]}")
+    def get_tokenizer(self):
+        return self
 
-    def close(self):
-        self.close_calls += 1
+    def apply_chat_template(self, history, add_generation_prompt):
+        assert isinstance(history, NativeChatHistory) and add_generation_prompt
+        if self.native.invalid_template:
+            raise RuntimeError("missing template")
+        return " ".join(message["content"] for message in history.messages)
 
-
-class BlockingService(FakeService):
-    """FakeService that blocks inside generate() until the blocker event is set.
-
-    Used to prove that close() waits for an in-flight send before closing the
-    service, and that close() does not interrupt a generation that is already
-    running.
-    """
-
-    def __init__(self, blocker):
-        super().__init__()
-        self._blocker = blocker
-
-    def generate(self, manifest_path, prompt, *, device="CPU", max_new_tokens=8):
-        self._blocker.wait()
-        return super().generate(manifest_path, prompt, device=device, max_new_tokens=max_new_tokens)
+    def generate(self, history, *, max_new_tokens):
+        assert isinstance(history, NativeChatHistory)
+        self.calls.append((history.messages, max_new_tokens))
+        if self.native.generation_error:
+            raise RuntimeError("generation failed")
+        return SimpleNamespace(texts=["castle"])
 
 
-class OpenVINOChatSessionTests(unittest.TestCase):
-    def test_first_turn(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc)
-        turn = s.send("hi")
-        self.assertEqual(turn.user, "hi")
-        self.assertIn("reply", turn.assistant)
-        self.assertEqual(len(svc.calls), 1)
-        self.assertIn("User: hi", svc.calls[0][1])
-
-    def test_second_turn_includes_history(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc)
-        s.send("hi")
-        s.send("again")
-        self.assertEqual(len(svc.calls), 2)
-        self.assertIn("User: hi", svc.calls[1][1])
-        self.assertIn("Assistant: reply", svc.calls[1][1])
-        self.assertIn("User: again", svc.calls[1][1])
-
-    def test_isolation(self):
-        svc1, svc2 = FakeService(), FakeService()
-        a = OpenVINOChatSession("/tmp/a/manifest.json", service=svc1)
-        b = OpenVINOChatSession("/tmp/b/manifest.json", service=svc2)
-        a.send("x")
-        self.assertEqual(len(b.history), 0)
-
-    def test_failure_does_not_append(self):
-        svc = FakeService()
-        svc.generate = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc)
-        with self.assertRaises(RuntimeError):
-            s.send("hi")
-        self.assertEqual(len(s.history), 0)
-
-    def test_valid_defaults_are_accepted(self):
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=FakeService())
-        self.assertEqual(s._max_transcript_chars, 4000)
-
-    def test_invalid_max_transcript_chars_rejected(self):
-        for bad in (None, 0, -1, True, False, "4000", 3.5, []):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ChatSessionConfigError):
-                    OpenVINOChatSession("/tmp/m/manifest.json", service=FakeService(), max_transcript_chars=bad)
-
-    def test_close_idempotent_and_send_after(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc)
-        s.close()
-        self.assertEqual(svc.close_calls, 1)
-        s.close()  # second close must not double-close the service
-        self.assertEqual(svc.close_calls, 1)
-        with self.assertRaises(ChatSessionClosedError):
-            s.send("hi")
-
-    def test_concurrent_serialization(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc)
-        results = []
-        def worker(p):
-            results.append(s.send(p))
-        t1 = threading.Thread(target=worker, args=("a",))
-        t2 = threading.Thread(target=worker, args=("b",))
-        t1.start(); t2.start(); t1.join(); t2.join()
-        self.assertEqual(len(s.history), 2)
-
-    def test_close_closes_injected_service_once(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc)
-        s.close()
-        self.assertEqual(svc.close_calls, 1)
-        s.close()
-        self.assertEqual(svc.close_calls, 1)
-
-    def test_two_sessions_have_distinct_services(self):
-        a = OpenVINOChatSession("/tmp/a/manifest.json", service=FakeService())
-        b = OpenVINOChatSession("/tmp/b/manifest.json", service=FakeService())
-        self.assertIsNot(a._service, b._service)
-
-    def test_closing_one_session_closes_its_own_service(self):
-        a = FakeService()
-        b = FakeService()
-        s1 = OpenVINOChatSession("/tmp/a/manifest.json", service=a)
-        s2 = OpenVINOChatSession("/tmp/b/manifest.json", service=b)
-        s1.close()
-        self.assertEqual(a.close_calls, 1)
-        self.assertEqual(b.close_calls, 0)
-        s2.close()
-        self.assertEqual(b.close_calls, 1)
-
-    def test_close_waits_until_active_turns_finish(self):
-        import time
-        blocker = threading.Event()
-        svc = BlockingService(blocker)
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc)
-        # Close is only allowed once the active turn has finished; before that
-        # the service must still be open (i.e. not closed yet).
-        self.assertEqual(svc.close_calls, 0)
-        # Start a turn that blocks inside generate() until the blocker is set.
-        t = threading.Thread(target=s.send, args=("blocked",))
-        t.start()
-        # Wait for the worker to actually start and block inside generate().
-        time.sleep(0.5)
-        # While a generation is in flight, the service must still be open.
-        self.assertEqual(svc.close_calls, 0)
-        # Initiate close() in a separate thread so that it blocks while the
-        # generation is still active (proving close does not close the service
-        # while generate() is still running).
-        close_done = threading.Event()
-        close_err = []
-        def do_close():
-            try:
-                s.close()
-                close_done.set()
-            except Exception as e:  # noqa: BLE001
-                close_err.append(e)
-        c = threading.Thread(target=do_close)
-        c.start()
-        # While close() is blocked waiting for the active send, the service
-        # must still be open.
-        time.sleep(0.5)
-        self.assertEqual(svc.close_calls, 0)
-        # Release the blocked generation so the active send can finish.
-        blocker.set()
-        # Now close() should wake, close the service, and return.
-        c.join(timeout=5)
-        self.assertTrue(close_done.is_set())
-        self.assertFalse(close_err)
-        self.assertEqual(svc.close_calls, 1)
-        t.join(timeout=5)
-        self.assertEqual(len(svc.calls), 1)
-        with self.assertRaises(ChatSessionClosedError):
-            s.send("x")
-
-    def test_rejected_turn_does_not_modify_history(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc, max_transcript_chars=10)
-        with self.assertRaises(ChatSessionConfigError):
-            s.send("p" * 20)
-        self.assertEqual(s.history, [])
-
-    def test_transcript_limit_and_isolation_still_work(self):
-        a = OpenVINOChatSession("/tmp/a/manifest.json", service=FakeService(), max_transcript_chars=100)
-        b = OpenVINOChatSession("/tmp/b/manifest.json", service=FakeService(), max_transcript_chars=50)
-        a._history = [("a1", "a1")]
-        b._history = [("b1", "b1")]
-        a.send("ap")
-        b.send("bp")
-        self.assertEqual(len(a.history), 2)
-        self.assertEqual(a.history[1][0], "ap")
-        self.assertEqual(len(b.history), 2)
-        self.assertEqual(b.history[1][0], "bp")
-
-
-if __name__ == "__main__":
-    unittest.main()
-    def test_transcript_within_limit_counts_prefixes(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc, max_transcript_chars=1000)
-        s._history = [
-            ("Hello there", "Hi, I'm Alice"),
-            ("How are you", "I'm fine"),
-        ]
-        prompt = "Tell me a joke"
-        s.send(prompt)
-        full = svc.calls[0][1]
-        expected = (
-            "User: Hello there\nAssistant: Hi, I'm Alice"
-            "\nUser: How are you\nAssistant: I'm fine"
-            "\nUser: Tell me a joke\nAssistant:"
+class OpenVINOEnvironment:
+    def __init__(self, root, monkeypatch):
+        self.root = root
+        self.store = ModelStore(root / "models")
+        self.pipelines = []
+        self.initialization_error = False
+        self.invalid_template = False
+        self.generation_error = False
+        self.compile_observation = ArtifactObservation.POSITIVE
+        monkeypatch.setattr(
+            openvino_compatibility, "_detect_openvino_runtime",
+            lambda: openvino_compatibility.OpenVINORuntimeCapability(
+                available=True, supported_devices=("CPU",), genai_available=True,
+            ),
         )
-        self.assertEqual(full, expected)
-        self.assertLessEqual(len(full), s._max_transcript_chars)
-        self.assertIn("User: Hello there", full)
-        self.assertIn("Assistant: Hi, I'm Alice", full)
-        self.assertIn("User: How are you", full)
-        self.assertIn("Assistant: I'm fine", full)
-        self.assertIn("User: Tell me a joke", full)
-        self.assertIn("Assistant:", full)
+        monkeypatch.setattr(openvino_compatibility, "observe_openvino_read", self.observe_read)
+        monkeypatch.setattr(openvino_compatibility, "observe_openvino_compile", self.observe_compile)
+        genai = SimpleNamespace(ChatHistory=NativeChatHistory, LLMPipeline=self.load_pipeline)
+        monkeypatch.setattr(OpenVINOInferenceService, "_load_genai", lambda _: genai)
 
-    def test_older_complete_turns_removed(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc, max_transcript_chars=70)
-        s._history = [("u1", "a1"), ("u2", "a2"), ("u3", "a3")]
-        s.send("prompt")
-        full = svc.calls[0][1]
-        expected = "User: u2\nAssistant: a2\nUser: u3\nAssistant: a3\nUser: prompt\nAssistant:"
-        self.assertEqual(full, expected)
-        self.assertNotIn("User: u1", full)
-        self.assertIn("User: u2", full)
-        self.assertIn("User: u3", full)
-        self.assertIn("User: prompt", full)
-        self.assertLessEqual(len(full), s._max_transcript_chars)
+    def import_artifact(self, label):
+        source = self.root / label
+        source.mkdir()
+        (source / "openvino_model.xml").write_text("<model/>")
+        (source / "openvino_model.bin").write_bytes(label.encode())
+        imported = OpenVINOImportService(self.store).import_directory(source, MODEL_ID)
+        assert imported.success, imported.message
+        return resolve_openvino_artifact(
+            MODEL_ID, self.store, artifact_id=imported.artifact.artifact_id,
+        )[0]
 
-    def test_current_turn_exceeding_limit_rejected_without_generate(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc, max_transcript_chars=10)
-        long_prompt = "p" * 20
-        with self.assertRaises(ChatSessionConfigError) as ctx:
-            s.send(long_prompt)
-        self.assertIn("prompt exceeds max_transcript_chars", str(ctx.exception))
-        self.assertEqual(len(svc.calls), 0)
-        self.assertEqual(len(s.history), 0)
+    def load_pipeline(self, directory, device):
+        if self.initialization_error:
+            raise RuntimeError("pipeline failed to initialize")
+        pipeline = NativePipeline(directory, device, self)
+        self.pipelines.append(pipeline)
+        return pipeline
 
-    def test_generation_failure_after_history_selection(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc, max_transcript_chars=1000)
-        s._history = [("older", "reply")]
+    def evidence(self, artifact_path, artifact_reference, artifact_format, device, observation):
+        assert artifact_path.is_file()
+        return RuntimeArtifactEvidence(
+            runtime_identity="openvino", runtime_version=None,
+            artifact_reference=artifact_reference, artifact_format=artifact_format,
+            artifact_architecture=None, backend=device, observation=observation,
+            provenance="simulated native runtime",
+        )
 
-        def boom_generate(*args, **kwargs):
-            svc.calls.append((args[1],))
-            raise RuntimeError("boom")
+    def observe_read(self, *, artifact_path, artifact_reference, artifact_format, device):
+        return self.evidence(
+            artifact_path, artifact_reference, artifact_format, device,
+            ArtifactObservation.POSITIVE,
+        )
 
-        svc.generate = boom_generate
-        with self.assertRaises(RuntimeError):
-            s.send("now")
-        self.assertEqual(len(s.history), 1)
-        self.assertEqual(len(svc.calls), 1)
-        self.assertIn("User: older", svc.calls[0][0])
+    def observe_compile(self, *, artifact_path, artifact_reference, artifact_format, device, identity, model_store):
+        assert identity.artifact_path == artifact_path and model_store is self.store
+        return self.evidence(
+            artifact_path, artifact_reference, artifact_format, device, self.compile_observation,
+        )
 
-    def test_history_unchanged_when_current_turn_rejected(self):
-        svc = FakeService()
-        s = OpenVINOChatSession("/tmp/m/manifest.json", service=svc, max_transcript_chars=30)
-        s._history = [("keep", "this"), ("also", "keep")]
-        long_prompt = "p" * 20
-        with self.assertRaises(ChatSessionConfigError):
-            s.send(long_prompt)
-        self.assertEqual(s._history, [("keep", "this"), ("also", "keep")])
-        self.assertEqual(len(svc.calls), 0)
+    def admit(self, identity):
+        result = openvino_compatibility.evaluate_openvino_compatibility(
+            MODEL_ID, model_store=self.store, artifact_id=identity.artifact_id, device="CPU",
+        )
+        return apply_openvino_policy_to_admission(result)
 
-    def test_history_and_limit_isolation_between_sessions(self):
-        a = OpenVINOChatSession("/tmp/a/manifest.json", service=FakeService(), max_transcript_chars=100)
-        b = OpenVINOChatSession("/tmp/b/manifest.json", service=FakeService(), max_transcript_chars=50)
-        a._history = [("a", "a")]
-        a.send("apa")
-        b._history = [("b", "b")]
-        b.send("bpb")
-        self.assertEqual(len(a.history), 2)
-        self.assertEqual(len(b.history), 2)
-        self.assertEqual(a.history[0], ("a", "a"))
-        self.assertEqual(b.history[0], ("b", "b"))
-        self.assertEqual(a.history[1][0], "apa")
-        self.assertEqual(b.history[1][0], "bpb")
-        self.assertNotEqual(a._max_transcript_chars, b._max_transcript_chars)
+    def open(self, identity, *, admission, device="CPU", **selectors):
+        return open_chat_session(
+            MODEL_ID, dependencies=ChatDependencies(model_store=self.store), device=device,
+            openvino_identity=identity, openvino_admission=admission, **selectors,
+        ).session
 
-if __name__ == "__main__":
-    unittest.main()
+
+@pytest.fixture
+def openvino_environment(tmp_path, monkeypatch):
+    return OpenVINOEnvironment(tmp_path, monkeypatch)
+
+
+def test_two_turns_reuse_admitted_pipeline_with_native_history(openvino_environment):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    other = env.import_artifact("second")
+    session = env.open(exact, admission=env.admit(exact), content_id=exact.content_id)
+    assert session.state is ChatSessionState.READY
+    (other.artifact_path.parent / "openvino_model.bin").write_bytes(b"changed")
+    try:
+        assert session.send("name a place").assistant == "castle"
+        assert session.send("which place?", max_tokens=17).assistant == "castle"
+        assert len(env.pipelines) == 1
+        pipeline = env.pipelines[0]
+        assert pipeline.directory == exact.manifest_path.parent
+        assert pipeline.device == "CPU"
+        first, second = pipeline.calls
+        assert first == ([{"role": "user", "content": "name a place"}], 32)
+        assert second == ([
+            {"role": "user", "content": "name a place"},
+            {"role": "assistant", "content": "castle"},
+            {"role": "user", "content": "which place?"},
+        ], 17)
+        assert session.turn_count == len(session.history) == 2
+    finally:
+        session.close()
+    session.close()
+    assert session.state is ChatSessionState.CLOSED
+    assert not session.history and session._service._pipeline is None
+    with pytest.raises(ChatSessionClosedError):
+        session.send("too late")
+
+
+def test_admission_rejects_omission_conflicting_artifacts_and_device(openvino_environment):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    other = env.import_artifact("second")
+    admission = env.admit(exact)
+    for identity, seal, device in (
+        (exact, None, "CPU"),
+        (other, admission, "CPU"),
+        (replace(exact, manifest_path=other.manifest_path), admission, "CPU"),
+        (exact, admission, "GPU"),
+    ):
+        with pytest.raises(ExecuteAdmissionDeniedError):
+            env.open(identity, admission=seal, device=device)
+    with pytest.raises(RunPreparationFailedError):
+        env.open(exact, admission=admission, content_id=other.content_id)
+    env.compile_observation = ArtifactObservation.NEGATIVE
+    with pytest.raises(ExecuteAdmissionDeniedError):
+        env.open(exact, admission=env.admit(exact))
+    assert not env.pipelines
+
+
+def test_missing_artifact_fails_preparation_without_switching(openvino_environment):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    env.import_artifact("second")
+    admission = env.admit(exact)
+    exact.artifact_path.unlink()
+    with pytest.raises(RunPreparationFailedError):
+        env.open(exact, admission=admission)
+    assert not env.pipelines
+
+
+def test_modified_admitted_content_fails_turn_without_switching(openvino_environment):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    env.import_artifact("second")
+    session = env.open(exact, admission=env.admit(exact))
+    session.send("remember this")
+    (exact.artifact_path.parent / "openvino_model.bin").write_bytes(b"replacement")
+    with pytest.raises(OpenVINOChatAuthorizationError):
+        session.send("next")
+    assert session.state is ChatSessionState.FAILED
+    assert session.turn_count == 1 and len(env.pipelines[0].calls) == 1
+    assert len(env.pipelines) == 1 and session._service._pipeline is None
+    session.close()
+
+
+def test_legacy_fingerprint_covers_undeclared_pipeline_files(openvino_environment):
+    env = openvino_environment
+    imported = env.import_artifact("first")
+    manifest = json.loads(imported.manifest_path.read_text())
+    manifest.pop("content_id")
+    manifest["sha256"] = hashlib.sha256(imported.artifact_path.read_bytes()).hexdigest()
+    imported.manifest_path.write_text(json.dumps(manifest))
+    template_path = imported.manifest_path.parent / "chat_template.jinja"
+    template_path.write_text("original template")
+    identity, _, _ = resolve_openvino_artifact(MODEL_ID, env.store)
+    assert identity.content_id is None and identity.content_fingerprint
+    admission = env.admit(identity)
+
+    template_path.write_text("modified template")
+    with pytest.raises(RunPreparationFailedError):
+        env.open(identity, admission=admission)
+    assert not env.pipelines
+
+
+@pytest.mark.parametrize("failure", ["initialization_error", "invalid_template"])
+def test_initialization_failure_drops_pipeline(openvino_environment, monkeypatch, failure):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    setattr(env, failure, True)
+    closed_services = []
+    close = OpenVINOInferenceService.close
+
+    def track_close(service):
+        close(service)
+        closed_services.append(service)
+
+    monkeypatch.setattr(OpenVINOInferenceService, "close", track_close)
+    with pytest.raises(ChatLaunchFailedError):
+        env.open(exact, admission=env.admit(exact))
+    assert len(closed_services) == 1 and closed_services[0]._pipeline is None
+
+
+def test_generation_failure_and_close_are_isolated(openvino_environment):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    admission = env.admit(exact)
+    session = env.open(exact, admission=admission)
+    other = env.open(exact, admission=admission)
+    try:
+        assert env.pipelines[0] is not env.pipelines[1]
+        session.send("remember this")
+        env.generation_error = True
+        with pytest.raises(ChatProcessError):
+            session.send("fails")
+        assert session.state is ChatSessionState.FAILED
+        assert session.history == [("remember this", "castle")]
+        assert session._service._pipeline is None
+        with pytest.raises(ChatSessionClosedError):
+            session.send("failed session")
+        session.close()
+        session.close()
+        assert not session.history
+        env.generation_error = False
+        other.send("still works")
+        assert other.turn_count == 1
+    finally:
+        session.close()
+        other.close()
+
+
+def test_history_and_output_limits(openvino_environment):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    session = env.open(exact, admission=env.admit(exact))
+    try:
+        with pytest.raises(ChatContextLimitError):
+            session.send("x" * 4001)
+        with pytest.raises(ChatTokenLimitError):
+            session.send("hello", max_tokens=129)
+        assert session.turn_count == 0 and not env.pipelines[0].calls
+        for turn in range(12):
+            session.send(f"turn {turn}")
+        assert session.turn_count == 12 and len(session.history) == 10
+        assert session.history[0] == ("turn 2", "castle")
+        session.send("x" * 3999)
+        assert len(env.pipelines[0].calls[-1][0]) == 1
+        assert not session.history
+    finally:
+        session.close()
+
+
+def test_close_waits_for_running_turn(openvino_environment, monkeypatch):
+    env = openvino_environment
+    exact = env.import_artifact("first")
+    session = env.open(exact, admission=env.admit(exact))
+    started = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    pipeline = env.pipelines[0]
+    generate = pipeline.generate
+    turns = []
+
+    def blocked_generate(history, *, max_new_tokens):
+        started.set()
+        assert release.wait(5)
+        return generate(history, max_new_tokens=max_new_tokens)
+
+    monkeypatch.setattr(pipeline, "generate", blocked_generate)
+
+    def close():
+        session.close()
+        closed.set()
+
+    turn_thread = threading.Thread(target=lambda: turns.append(session.send("running")))
+    close_thread = threading.Thread(target=close)
+    turn_thread.start()
+    assert started.wait(5)
+    close_thread.start()
+    try:
+        assert session._closing.wait(5)
+        assert not closed.is_set()
+    finally:
+        release.set()
+        turn_thread.join(5)
+        close_thread.join(5)
+    assert closed.is_set() and len(turns) == 1
+    assert session._service._pipeline is None and not session.history
+
+
+@pytest.mark.parametrize("scenario", ["before_first", "during", "completion_wins", "sdk_error", "close"])
+def test_cancellable_turn_uses_one_operation_and_preserves_confirmed_history(
+    openvino_environment, monkeypatch, scenario,
+):
+    from castlearq.chat import ChatSessionConfigError, OpenVINOChatTurnCancelled
+
+    env = openvino_environment
+    identity = env.import_artifact("cancel")
+    original_load = OpenVINOInferenceService._load_genai
+
+    def genai_with_streamer(service):
+        genai = original_load(service)
+        genai.StreamerBase = object
+        genai.StreamingStatus = SimpleNamespace(RUNNING="running", CANCEL="cancel")
+        return genai
+
+    monkeypatch.setattr(OpenVINOInferenceService, "_load_genai", genai_with_streamer)
+    session = env.open(identity, admission=env.admit(identity))
+    other = env.open(identity, admission=env.admit(identity))
+    assert session.cancel_supported
+    assert session.request_cancel("target") == "not_started"
+    session.send("confirmed")
+    pipeline = env.pipelines[0]
+    original_generate = pipeline.generate
+    started, release = threading.Event(), threading.Event()
+    outcomes = []
+
+    def generate(history, *, max_new_tokens, streamer=None):
+        if streamer is None:
+            return original_generate(history, max_new_tokens=max_new_tokens)
+        if scenario != "before_first":
+            assert streamer.write(1) == "running"
+        started.set()
+        assert release.wait(5)
+        if scenario == "completion_wins":
+            return SimpleNamespace(texts=["finished"])
+        assert streamer.write(2) == "cancel"
+        streamer.end()
+        if scenario == "sdk_error":
+            raise RuntimeError("SDK failed after a cancellation request")
+        return SimpleNamespace(texts=["discarded"], finish_reasons=[SimpleNamespace(name="NONE")])
+
+    def send():
+        try:
+            outcomes.append(session.send("interrupted", operation_id="target"))
+        except (OpenVINOChatTurnCancelled, ChatProcessError) as error:
+            outcomes.append(error)
+
+    monkeypatch.setattr(pipeline, "generate", generate)
+    generating = threading.Thread(target=send)
+    closing = threading.Thread(target=session.close)
+    generating.start()
+    try:
+        assert started.wait(5)
+        assert other.request_cancel("target") == "not_started"
+        assert session.request_cancel("different") == "not_active"
+        if scenario == "close":
+            closing.start()
+            assert session._closing.wait(5)
+            assert session.request_cancel("target") == "not_active"
+            assert session._service._pipeline is pipeline
+        else:
+            assert session.request_cancel("target") == session.request_cancel("target") == "pending"
+    finally:
+        release.set()
+        generating.join(5)
+        if closing.ident is not None:
+            closing.join(5)
+        other.close()
+    assert not generating.is_alive() and not closing.is_alive()
+    assert len(outcomes) == 1
+    try:
+        if scenario == "completion_wins":
+            assert outcomes[0].assistant == "finished"
+            assert session.history == [("confirmed", "castle"), ("interrupted", "finished")]
+            assert session.request_cancel("target") == "not_active"
+        elif scenario == "sdk_error":
+            assert isinstance(outcomes[0], ChatProcessError)
+            assert session.state == ChatSessionState.FAILED
+            assert session.history == [("confirmed", "castle")]
+            assert session.request_cancel("target") == "not_active"
+        elif scenario == "close":
+            assert isinstance(outcomes[0], OpenVINOChatTurnCancelled)
+            assert session.state == ChatSessionState.CLOSED
+            assert session._service._pipeline is None
+        else:
+            assert isinstance(outcomes[0], OpenVINOChatTurnCancelled)
+            assert session.state == ChatSessionState.READY
+            assert session.turn_count == 1
+            assert session.request_cancel("target") == "cancelled"
+            with pytest.raises(ChatSessionConfigError):
+                session.send("replayed", operation_id="target")
+            session.send("next")
+            assert session.request_cancel("target") == "not_active"
+            assert session._service._pipeline is pipeline
+            assert [m["content"] for m in pipeline.calls[-1][0]] == ["confirmed", "castle", "next"]
+            assert session.history == [("confirmed", "castle"), ("next", "castle")]
+    finally:
+        session.close()

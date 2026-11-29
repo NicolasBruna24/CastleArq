@@ -489,6 +489,8 @@ class MainRunTests(unittest.TestCase):
                 self.model.model_id,
                 quantization="Q4_K_M",
                 filename="model.Q4_K_M.gguf",
+                artifact_id=None,
+                content_id=None,
             )
 
     def test_main_cli_forwards_selection_to_run(self):

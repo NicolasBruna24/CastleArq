@@ -334,7 +334,8 @@ class ResolutionTests(unittest.TestCase):
         h.run(quantization="Q4_K_M", filename=None)
         self.assertEqual(
             h.resolve_kwargs,
-            {"model_id": "m1", "quantization": "Q4_K_M", "filename": None},
+            {"model_id": "m1", "quantization": "Q4_K_M", "filename": None,
+             "artifact_id": None, "content_id": None},
         )
 
     def test_resolution_failure_is_preparation_failure(self):

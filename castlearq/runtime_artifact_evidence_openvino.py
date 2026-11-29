@@ -17,6 +17,11 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from castlearq.model_store import ModelStore
+    from castlearq.openvino_resolution import OpenVINOArtifactIdentity
 
 from castlearq.runtime_artifact_evidence import (
     ArtifactObservation,
@@ -159,10 +164,12 @@ def observe_openvino_read(
 
 def observe_openvino_compile(
     *,
-    artifact_path: Optional[Path] = None,
+    artifact_path: Path | None = None,
     artifact_reference: str = "",
     artifact_format: str = "openvino ir",
-    device: Optional[str] = None,
+    device: str | None = None,
+    identity: OpenVINOArtifactIdentity | None = None,
+    model_store: ModelStore | None = None,
 ) -> RuntimeArtifactEvidence:
     """Etapa B: Compilación del modelo OpenVINO.
 
@@ -201,35 +208,72 @@ def observe_openvino_compile(
             provenance=provenance + " [no artifact path]",
         )
 
-    core = _create_core(operation="compile_model")
-    try:
-        model = core.read_model(str(artifact_path))
-    except OpenVINOArtifactRejectedError as error:
-        return _evidence(
-            reference=artifact_reference,
-            artifact_format=artifact_format,
-            backend=base_backend,
-            observation=ArtifactObservation.NEGATIVE,
-            provenance=f"{provenance} [rejected at read_model]: {error}",
+    if device not in (None, "CPU", "GPU"):
+        raise OpenVINORuntimeObservationError(
+            "OpenVINO compilation requires CPU or GPU",
+            operation="compile_model", stage="device_unavailable",
         )
-    except Exception as error:
-        raise OpenVINORuntimeObservationError(
-            f"Compilation could not proceed: read_model failed: {error}",
-            operation="compile_model",
-            stage="read_model",
-        ) from error
-    try:
-        core.compile_model(model, device_name=device or "CPU")
-    except Exception as error:
-        raise OpenVINORuntimeObservationError(
-            f"OpenVINO compile_model failed: {error}",
-            operation="compile_model",
-            stage="compile_model",
-        ) from error
+    if device == "GPU":
+        if (
+            identity is None or model_store is None
+            or identity.artifact_path != artifact_path
+            or identity.artifact_id != artifact_reference
+            or identity.format != artifact_format
+        ):
+            raise OpenVINORuntimeObservationError(
+                "GPU compilation requires the exact resolved artifact identity",
+                operation="compile_model", stage="identity_mismatch",
+            )
+        from .openvino_compile_check import check_gpu_compilation
+
+        observation = check_gpu_compilation(identity, model_store)
+    else:
+        observation, _ = _compile_openvino(artifact_path, device or "CPU")
+
+    if observation is ArtifactObservation.NEGATIVE:
+        provenance_parts.append("[rejected at read_model]")
     return _evidence(
         reference=artifact_reference,
         artifact_format=artifact_format,
         backend=base_backend,
-        observation=ArtifactObservation.POSITIVE,
-        provenance=provenance,
+        observation=observation,
+        provenance=" ".join(provenance_parts),
     )
+
+
+def _compile_openvino(
+    artifact_path: Path, device: str, *, verify_gpu: bool = False,
+) -> tuple[ArtifactObservation, list[str]]:
+    """Compile the real IR. The GPU caller runs this function in a fresh child."""
+    core = _create_core(operation="compile_model")
+    if verify_gpu:
+        try:
+            devices = core.available_devices
+        except Exception as error:
+            raise OpenVINORuntimeObservationError(
+                "OpenVINO GPU enumeration failed", operation="compile_model",
+                stage="initialization_failed",
+            ) from error
+        if device not in devices:
+            raise OpenVINORuntimeObservationError(
+                "OpenVINO GPU unavailable in compile process", operation="compile_model",
+                stage="device_unavailable",
+            )
+    try:
+        model = core.read_model(str(artifact_path))
+    except OpenVINOArtifactRejectedError:
+        return ArtifactObservation.NEGATIVE, []
+    except Exception as error:
+        raise OpenVINORuntimeObservationError(
+            f"Compilation could not proceed: read_model failed: {error}",
+            operation="compile_model", stage="read_model",
+        ) from error
+    try:
+        compiled = core.compile_model(model, device_name=device)
+        execution_devices = list(compiled.get_property("EXECUTION_DEVICES")) if verify_gpu else []
+    except Exception as error:
+        raise OpenVINORuntimeObservationError(
+            f"OpenVINO compile_model failed: {error}",
+            operation="compile_model", stage="compile_model",
+        ) from error
+    return ArtifactObservation.POSITIVE, execution_devices

@@ -35,7 +35,7 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(resolve_acquisition_locator(self.mid),(SRC,REPO))
         # simulate acquired artifact in ModelStore
         store=ModelStore(__import__("pathlib").Path(self.tmp.name)/"store")
-        spec=ArtifactSpec(model_id=self.mid,source=SRC,repository=REPO,filename="m.gguf",format="GGUF",quantization="Q4_K_M",revision=REV)
+        spec=ArtifactSpec(model_id=self.mid,source=SRC,repository=REPO,filename="m.gguf",format="GGUF",backend="gguf",quantization="Q4_K_M",revision=REV)
         store.save_manifest(spec)
         with open(store._artifact_directory(spec)/"m.gguf","wb") as f:
             f.write(b"GGUF-fake")

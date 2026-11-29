@@ -36,6 +36,7 @@ class _AdmissionProvenance:
 
     status: str
     verdict: str | None
+    content_id: str | None
     _admission_ref: weakref.ReferenceType[EvaluationAdmission]
 
     def __init__(
@@ -50,6 +51,7 @@ class _AdmissionProvenance:
             raise ValueError("admission provenance can only be issued internally")
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "verdict", verdict)
+        object.__setattr__(self, "content_id", admission.content_id)
         object.__setattr__(self, "_admission_ref", weakref.ref(admission))
 
     def belongs_to(self, admission: EvaluationAdmission) -> bool:
@@ -58,10 +60,19 @@ class _AdmissionProvenance:
 
 
 def _issue_evaluation_admission(
-    status: str, verdict: str | None
+    status: str,
+    verdict: str | None,
+    content_id: str | None = None,
 ) -> EvaluationAdmission:
-    """Create an admission and seal bound to that exact instance."""
+    """Create an admission and seal bound to that exact instance.
+
+    ``content_id`` binds the admission to the concrete evaluated content.
+    When not ``None``, the admission can only be reused for an artifact
+    carrying the same ``content_id``.
+    """
     admission = EvaluationAdmission(status=status, verdict=verdict)
+    if content_id is not None:
+        object.__setattr__(admission, "content_id", content_id)
     provenance = _AdmissionProvenance(
         status,
         verdict,
@@ -82,14 +93,17 @@ class EvaluationAdmission:
 
     ``_admission_provenance`` is a per-instance immutable mark set by the
     evaluation policy. It binds provenance to this exact object and its
-    status/verdict pair. ``dataclasses.replace()`` creates a new, unissued
-    object and is rejected. ``copy.copy()`` and ``copy.deepcopy()`` return
+    status, verdict, and content identity. ``dataclasses.replace()`` creates a
+    new, unissued object and is rejected. ``copy.copy()`` and ``copy.deepcopy()`` return
     this immutable instance itself, so supported copies retain authorization
     without transferring it. The field is not part of equality or repr.
     """
 
     status: str
     verdict: str | None = None
+    content_id: str | None = field(
+        default=None, init=False, repr=True, compare=True
+    )
     _admission_provenance: _AdmissionProvenance | None = field(
         default=None, init=False, repr=False, compare=False
     )

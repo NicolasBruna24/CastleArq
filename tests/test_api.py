@@ -294,9 +294,11 @@ class ArtifactEndpointTests(unittest.TestCase):
                 "filename",
                 "quantization",
                 "backend",
+                "format",
                 "size_bytes",
                 "state",
                 "artifact_id",
+                "content_id",
                 "message",
             },
         )
@@ -354,6 +356,21 @@ class ArtifactEndpointTests(unittest.TestCase):
         dtos = list_artifact_dtos(self.store)
         self.assertEqual([dto.state for dto in dtos], ["not_downloaded", "failed"])
         self.assertEqual(dtos[-1].artifact_id, None)
+
+    def test_artifacts_endpoint_includes_format_and_content_id(self):
+        """GET /v1/artifacts expone format y content_id de cada artefacto."""
+        spec = artifact(content_id="cid-1234567890abcdef")
+        self.store.save_manifest(spec)
+        status, _, payload = self._start().get_json("/v1/artifacts")
+        self.assertEqual(status, 200)
+        entries = payload["artifacts"]
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["format"], spec.format)
+        self.assertEqual(entry["content_id"], spec.content_id)
+        self.assertEqual(entry["artifact_id"], spec.artifact_id)
+        self.assertEqual(entry["backend"], spec.backend)
+        self.assertEqual(entry["quantization"], spec.quantization)
 
 
 class ModelDtoTests(unittest.TestCase):
@@ -685,6 +702,31 @@ class RunEndpointTests(unittest.TestCase):
             {"model_id": "m", "prompt": "p", "backend": "cuda"},
         )
         for bad in bad_payloads:
+            with self.subTest(payload=bad):
+                with self.assertRaises(ValueError):
+                    parse_run_request(bad)
+
+    def test_run_dto_parsing_accepts_artifact_id_and_content_id(self):
+        """artifact_id/content_id son campos opcionales válidos en /v1/run."""
+        req = parse_run_request({
+            "model_id": "m", "prompt": "p",
+            "artifact_id": "abc123",
+            "content_id": "def456",
+        })
+        self.assertEqual(req.artifact_id, "abc123")
+        self.assertEqual(req.content_id, "def456")
+        # Sin los campos, siguen siendo None.
+        req2 = parse_run_request({"model_id": "m", "prompt": "p"})
+        self.assertIsNone(req2.artifact_id)
+        self.assertIsNone(req2.content_id)
+
+    def test_run_dto_parsing_rejects_invalid_artifact_id(self):
+        for bad in (
+            {"model_id": "m", "prompt": "p", "artifact_id": 5},
+            {"model_id": "m", "prompt": "p", "artifact_id": ""},
+            {"model_id": "m", "prompt": "p", "content_id": 5},
+            {"model_id": "m", "prompt": "p", "content_id": ""},
+        ):
             with self.subTest(payload=bad):
                 with self.assertRaises(ValueError):
                     parse_run_request(bad)
@@ -1501,6 +1543,20 @@ class BackendDtoContractTests(unittest.TestCase):
         dto = _artifact_dto(self._entry(None, ArtifactState.FAILED, "invalid manifest"))
         self.assertIsNone(dto.backend)
         self.assertIsNone(dto.to_dict()["backend"])
+        self.assertIsNone(dto.format)
+        self.assertIsNone(dto.content_id)
+        self.assertIsNone(dto.to_dict()["format"])
+        self.assertIsNone(dto.to_dict()["content_id"])
+
+    def test_artifact_dto_includes_format_and_content_id(self):
+        spec = artifact(backend="gguf", content_id="cid-1234567890abcdef")
+        dto = _artifact_dto(self._entry(spec))
+        self.assertEqual(dto.format, "GGUF")
+        self.assertEqual(dto.content_id, "cid-1234567890abcdef")
+        d = dto.to_dict()
+        self.assertEqual(d["format"], "GGUF")
+        self.assertEqual(d["content_id"], "cid-1234567890abcdef")
+        self.assertEqual(d["artifact_id"], spec.artifact_id)
 
 
 if __name__ == "__main__":

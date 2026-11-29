@@ -30,11 +30,12 @@ import os
 import re
 import stat
 import errno
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .compatibility import default_config_path
+from .gguf_reader import GGUFReadError, read_architecture_evidence
 from .models import ArtifactSpec, ArtifactState
 
 
@@ -220,6 +221,133 @@ class ModelStore:
             entries.append(self.inspect_manifest(manifest_path, verify=verify))
         return entries
 
+    def list_models(self, *, verify: bool = False) -> list[str]:
+        """Devuelve los ``model_id`` disponibles en el store, sin duplicados.
+
+        Agrupa los resultados de :meth:`list_artifacts` por ``model_id`` y
+        devuelve cada identidad lógica una sola vez, en orden determinista.
+        Las entradas cuyo manifest no se pudo interpretar (``artifact`` es
+        ``None``) se ignoran.
+
+        No modifica manifests ni el filesystem.
+        """
+        model_ids: set[str] = set()
+        for stored in self.list_artifacts(verify=verify):
+            artifact = stored.artifact
+            if artifact is not None and artifact.model_id:
+                model_ids.add(artifact.model_id)
+        return sorted(model_ids)
+
+    def get_model_artifacts(
+        self,
+        model_id: str,
+        *,
+        verify: bool = False,
+    ) -> list[StoredArtifact]:
+        """Devuelve los artefactos pertenecientes a ``model_id``.
+
+        Admite varios artefactos bajo el mismo modelo (GGUF, OpenVINO u otros
+        backends). Cada resultado conserva la información de ``ArtifactSpec``
+        y el estado de integridad derivado por :meth:`inspect_manifest`.
+
+        Devuelve una lista vacía cuando el modelo no existe o ninguno de sus
+        artefactos pudo interpretarse.
+        """
+        if not isinstance(model_id, str) or not model_id.strip():
+            return []
+        return [
+            stored
+            for stored in self.list_artifacts(verify=verify)
+            if stored.artifact is not None
+            and stored.artifact.model_id == model_id
+        ]
+
+    def find_artifacts(
+        self,
+        *,
+        model_id: str | None = None,
+        backend: str | None = None,
+        format: str | None = None,
+        verify: bool = False,
+    ) -> list[StoredArtifact]:
+        """Devuelve artefactos filtrando por modelo, backend y/o formato.
+
+        Los filtros se aplican de forma acumulativa (AND). Cuando no se
+        proporciona ningún filtro, el comportamiento equivale a
+        :meth:`list_artifacts`.
+
+        Los valores de ``backend`` y ``format`` se comparan tal cual se
+        declaran en ``ArtifactSpec`` (sin aliases ni normalizaciones nuevas).
+        """
+        results: list[StoredArtifact] = []
+        for stored in self.list_artifacts(verify=verify):
+            artifact = stored.artifact
+            if artifact is None:
+                continue
+            if model_id is not None and artifact.model_id != model_id:
+                continue
+            if backend is not None and artifact.backend != backend:
+                continue
+            if format is not None and artifact.format != format:
+                continue
+            results.append(stored)
+        return results
+
+    def find_artifact(
+        self,
+        *,
+        model_id: str,
+        artifact_id: str | None = None,
+        content_id: str | None = None,
+        backend: str | None = None,
+        format: str | None = None,
+        verify: bool = False,
+    ) -> StoredArtifact | None:
+        """Localiza un único artefacto mediante identificadores y filtros.
+
+        Los criterios se aplican de forma acumulativa (AND): ``model_id``,
+        ``artifact_id``, ``content_id``, ``backend`` y ``format``. ``artifact_id``
+        identifica el artefacto almacenado (nombre del directorio);
+        ``content_id`` identifica el contenido según el contrato existente.
+        No se asume que sean intercambiables.
+
+        Devuelve:
+
+        * el ``StoredArtifact`` cuando hay exactamente un candidato;
+        * ``None`` cuando no hay candidatos;
+        * lanza :exc:`ModelStoreError` cuando hay varios candidatos
+          (ambigüedad), para no ocultarla devolviendo ``None``.
+
+        ``verify`` se reenvía a :meth:`list_artifacts` y, por tanto, a
+        :meth:`inspect_manifest`; no se introduce una verificación paralela.
+        """
+        results = self.find_artifacts(
+            model_id=model_id,
+            backend=backend,
+            format=format,
+            verify=verify,
+        )
+        filtered: list[StoredArtifact] = []
+        for stored in results:
+            artifact = stored.artifact
+            if artifact is None:
+                continue
+            if artifact_id is not None and artifact.artifact_id != artifact_id:
+                continue
+            if content_id is not None and artifact.content_id != content_id:
+                continue
+            filtered.append(stored)
+
+        if len(filtered) == 0:
+            return None
+        if len(filtered) > 1:
+            raise ModelStoreError(
+                "Ambiguous artifact resolution: multiple candidates match "
+                f"the requested identifiers for model {model_id!r}; "
+                "provide additional criteria to disambiguate"
+            )
+        return filtered[0]
+
     def save_manifest(self, artifact: ArtifactSpec) -> Path:
         """Persist declared artifact metadata plus an acquisition record.
 
@@ -373,6 +501,34 @@ class ModelStore:
                 return StoredArtifact(
                     artifact, ArtifactState.FAILED, safe_manifest, "File size differs from manifest"
                 )
+            declared_gguf = artifact.format.strip().lower() == "gguf"
+            if (declared_gguf and artifact.backend not in (None, "gguf")) or (
+                artifact.backend == "gguf" and not declared_gguf
+            ):
+                return StoredArtifact(
+                    artifact, ArtifactState.FAILED, safe_manifest, "GGUF format and backend disagree"
+                )
+            association_problem = None
+            if declared_gguf and artifact.backend is None:
+                # Older imports recorded a content ID, while older downloads
+                # could record a SHA-256 without recording a backend.
+                declared_digest = (
+                    artifact.content_id if artifact.content_id is not None else artifact.sha256
+                )
+                if (
+                    artifact.is_bundle or artifact.file_checksums or not file_path.is_file()
+                    or not re.fullmatch(r"[0-9a-fA-F]{64}", declared_digest or "")
+                ):
+                    association_problem = "Legacy GGUF needs a single regular file and a content digest"
+                else:
+                    try:
+                        architecture = read_architecture_evidence(file_path).architecture_raw
+                    except GGUFReadError:
+                        architecture = None
+                    if architecture and architecture.strip():
+                        artifact = replace(artifact, backend="gguf")
+                    else:
+                        association_problem = "Legacy GGUF header is unconfirmed"
             if verify:
                 # Determine which integrity identifiers are present
                 identifiers_present = []
@@ -388,7 +544,7 @@ class ModelStore:
                 if not identifiers_present:
                     if not artifact.is_bundle:
                         # Non-bundle artifact: integrity unknown, keep DOWNLOADED.
-                        return StoredArtifact(artifact, ArtifactState.DOWNLOADED, safe_manifest)
+                        return StoredArtifact(artifact, ArtifactState.DOWNLOADED, safe_manifest, association_problem)
                     # Bundle artifact: no identifier verification. The filesystem
                     # bundle checks below still run (missing aux, symlinks,
                     # checksums...). State is decided there.
@@ -498,7 +654,7 @@ class ModelStore:
                 # Bundle without identifiers (and verify=False): state is DOWNLOADED.
                 state = ArtifactState.DOWNLOADED
                 message = None
-            return StoredArtifact(artifact, state, safe_manifest, message)
+            return StoredArtifact(artifact, state, safe_manifest, message or association_problem)
         except (OSError, ValueError, KeyError, TypeError, UnsafePathError) as error:
             return StoredArtifact(None, ArtifactState.FAILED, manifest_path, str(error))
 

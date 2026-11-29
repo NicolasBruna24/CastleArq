@@ -10,11 +10,14 @@ the evaluation implementation and receives the resulting immutable package.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from .evaluation_admission import apply_policy_to_admission
 from .evaluate_compatibility import (
     EvaluateCompatibilityDependencies,
     evaluate_model_compatibility,
 )
+from .execution import ExecutionTarget
 from .execute_model import (
     ExecuteAdmissionDeniedError,
     ExecuteModelDependencies,
@@ -26,6 +29,7 @@ from .execute_model import (
 from .execution_preparation import AdmissionDeniedError, require_evaluation_admission
 from .model_catalog import get_catalog
 from .model_store import ModelStore
+from .runtime_artifact_observer import VerifiedGGUFLoad
 from .runtime_devices import PhysicalDeviceIdentity
 from .runtime_backend_evidence import RuntimeBackendEvidence
 from .resolver import ResolvedModelArtifact
@@ -43,12 +47,36 @@ def prepare_execute_evaluation(
     requested_physical_identity: PhysicalDeviceIdentity | None = None,
     dependencies: ExecuteModelDependencies | None = None,
     resolved_model_artifact: ResolvedModelArtifact | None = None,
+    observed_load_producer: Callable[..., VerifiedGGUFLoad] | None = None,
 ) -> PreparedExecuteEvaluation:
     """Evaluate compatibility, admit, then resolve and prepare one destination."""
     deps = dependencies if dependencies is not None else ExecuteModelDependencies()
 
     store = deps.model_store if deps.model_store is not None else ModelStore()
     models = deps.models if deps.models is not None else get_catalog()
+    capability = (
+        deps.capability_provider()
+        if observed_load_producer is not None and deps.capability_provider is not None
+        else None
+    )
+    backend_evidence = None
+    if observed_load_producer is not None and backend_preference == "Vulkan":
+        device = next(
+            (listed for listed in capability.devices if listed.identifier == requested_device_id),
+            None,
+        ) if capability is not None else None
+        if (
+            device is None or requested_physical_identity is None
+            or device.physical_identity is None or not device.physical_identity.matches(requested_physical_identity)
+        ):
+            raise ExecutePreparationError("Observed Vulkan requires a selected device with verified PCI identity")
+        backend_evidence = RuntimeBackendEvidence.from_target(
+            capability, ExecutionTarget(
+                runtime=capability.name, backend="Vulkan", requested_backend="Vulkan",
+                requested_device_argument=device.identifier, runtime_device=device,
+                required_physical_identity=requested_physical_identity,
+            ),
+        )
 
     # 1. Evaluar compatibilidad primero (Alternativa B).
     evaluation = evaluate_model_compatibility(
@@ -59,7 +87,9 @@ def prepare_execute_evaluation(
         dependencies=EvaluateCompatibilityDependencies(
             model_store=store,
             models=models,
-            capability=None,
+            capability=capability,
+            runtime_backend_evidence=backend_evidence,
+            runtime_artifact_evidence_producer=observed_load_producer,
             resolved_model_artifact=resolved_model_artifact,
         ),
     )

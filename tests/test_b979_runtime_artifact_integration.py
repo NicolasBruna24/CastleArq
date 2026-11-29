@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -26,7 +29,7 @@ from castlearq.model_domain import (
     ModelQuantization,
     QuantizationStatus,
 )
-from castlearq.model_store import StoredArtifact
+from castlearq.model_store import ModelStore
 from castlearq.models import ArtifactSpec, ArtifactState, ModelSpec
 from castlearq.observation_knowledge import IntegrationResult
 from castlearq.runtime_artifact_evidence import (
@@ -36,7 +39,7 @@ from castlearq.runtime_artifact_evidence import (
 from castlearq.runtime_artifact_observer import RuntimeObservationError
 from castlearq.runtimes import PromptInputMode, RuntimeCapability
 from castlearq.evaluation_policy import EvaluationOrigin
-from tests.evaluation_fixtures import strict_evaluation
+from tests.evaluation_fixtures import controlled_gguf_load, gguf_header, strict_evaluation
 
 
 def _evidence(observation):
@@ -202,309 +205,164 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(_verdict_value(admission), "compatible")
 
 
-class _FakeStore:
-    def __init__(self, entries):
-        self._entries = entries
-
-    def list_artifacts(self, *, verify: bool = False):
-        return self._entries
-
-
-def _deps(**overrides):
-    artifact = _artifact(model_id="qwen2.5-coder-7b-instruct")
-    base = {
-        "model_store": _FakeStore([
-            StoredArtifact(artifact=artifact, state=artifact.state,
-                           manifest_path=Path("/tmp/manifest.json"))
-        ]),
-        "models": (_spec(id="qwen2.5-coder-7b-instruct"),),
-        "capability": _capability(),
-        "registry": ik.INITIAL_KNOWLEDGE_REGISTRY,
-        "integrate_fn": lambda: IntegrationResult(),
-        "evaluate_fn": mock.Mock(return_value="EVAL-SENTINEL"),
-    }
-    base.update(overrides)
-    return uc.EvaluateCompatibilityDependencies(**base)
-
-
-class WiringTests(unittest.TestCase):
-    """evaluate_model_compatibility produces and transports the evidence."""
-
-    def test_evidence_is_produced_and_forwarded_to_evaluation(self):
-        sentinel = _evidence(ArtifactObservation.POSITIVE)
-        observer = mock.Mock(return_value=sentinel)
-        captured = {}
-
-        def evaluate_fn(**kwargs):
-            captured.update(kwargs)
-            return "EVAL-SENTINEL"
-
-        result = uc.evaluate_model_compatibility(
-            "qwen2.5-coder-7b-instruct",
-            dependencies=_deps(runtime_artifact_evidence_producer=observer,
-                               evaluate_fn=evaluate_fn),
+class ManagedGGUFTests(unittest.TestCase):
+    def setUp(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        self.store = ModelStore(Path(tempdir.name))
+        self.executable = Path(tempdir.name) / "llama"
+        self.executable.write_bytes(b"simulated runtime")
+        self.model_id = "qwen2.5-coder-7b-instruct"
+        data = gguf_header("qwen2")
+        self.artifact = _artifact(
+            model_id=self.model_id,
+            backend="gguf",
+            content_id=hashlib.sha256(data).hexdigest(),
+            size_bytes=len(data),
         )
+        manifest = self.store.save_manifest(self.artifact)
+        self.path = manifest.parent / self.artifact.filename
+        self.path.write_bytes(data)
+
+    def evaluate(self, backend=None, **overrides):
+        options = {
+            "model_store": self.store,
+            "models": (_spec(id=self.model_id),),
+            "capability": replace(_capability(), executable_path=str(self.executable)),
+            "registry": ik.INITIAL_KNOWLEDGE_REGISTRY,
+            "integrate_fn": IntegrationResult,
+        }
+        options.update(overrides)
+        return uc.evaluate_model_compatibility(
+            self.model_id, backend=backend,
+            dependencies=uc.EvaluateCompatibilityDependencies(**options),
+        )
+
+
+class WiringTests(ManagedGGUFTests):
+    def test_evidence_is_produced_and_forwarded_to_evaluation(self):
+        observer = mock.Mock(side_effect=controlled_gguf_load())
+        result = self.evaluate("CPU", runtime_artifact_evidence_producer=observer)
         observer.assert_called_once()
-        self.assertIs(captured["runtime_artifact_evidence"], sentinel)
-        self.assertEqual(result.status, "evaluated")
+        target = observer.call_args.kwargs["target"]
+        self.assertEqual(result.status, "evaluated", result.blocking_outcome)
+        self.assertEqual(result.runtime_artifact_evidence, result.verified_load.evidence_for(target))
+        self.assertIs(_status(result.evaluation, "runtime artifact support"), CheckStatus.PASSED)
 
     def test_observer_receives_resolved_context(self):
-        observer = mock.Mock(return_value=_evidence(ArtifactObservation.UNKNOWN))
-        uc.evaluate_model_compatibility(
-            "qwen2.5-coder-7b-instruct",
-            dependencies=_deps(runtime_artifact_evidence_producer=observer),
-        )
-        kwargs = observer.call_args.kwargs
-        self.assertEqual(kwargs["executable_path"], "/usr/bin/fake")
-        self.assertEqual(kwargs["artifact_format"], "GGUF")
-        # No declared backend -> no concrete device could be determined.
-        self.assertIsNone(kwargs["device"])
+        observer = mock.Mock(return_value=None)
+        self.evaluate("CPU", runtime_artifact_evidence_producer=observer)
+        target = observer.call_args.kwargs["target"]
+        self.assertEqual(target.executable_path, str(self.executable))
+        self.assertEqual(target.artifact_format, "GGUF")
+        self.assertEqual(target.artifact_architecture, "qwen2")
+        self.assertEqual(target.artifact_path, self.path)
+        self.assertEqual(target.content_id, self.artifact.content_id)
+        self.assertEqual(target.artifact_reference, self.artifact.artifact_id)
+        self.assertEqual(target.device, "none")
 
     def test_no_concrete_backend_yields_unknown_observation(self):
-        captured = {}
+        observer = mock.Mock()
+        result = self.evaluate(runtime_artifact_evidence_producer=observer)
+        observer.assert_not_called()
+        self.assertIsNone(result.runtime_artifact_evidence)
+        self.assertIs(_status(result.evaluation, "runtime artifact support"), CheckStatus.UNKNOWN)
 
-        def evaluate_fn(**kwargs):
-            captured.update(kwargs)
-            return "EVAL-SENTINEL"
-
-        uc.evaluate_model_compatibility(
-            "qwen2.5-coder-7b-instruct", dependencies=_deps(evaluate_fn=evaluate_fn),
-        )
-        # The real default observer runs no subprocess without a device.
-        self.assertIsNotNone(captured["runtime_artifact_evidence"])
-        self.assertIs(
-            captured["runtime_artifact_evidence"].observation,
-            ArtifactObservation.UNKNOWN,
-        )
-
-    def test_producer_error_propagates_as_evaluation_error(self):
-        def observer(**kwargs):
-            raise RuntimeObservationError("could not launch")
-
-        with self.assertRaises(RuntimeObservationError):
-            uc.evaluate_model_compatibility(
-                "qwen2.5-coder-7b-instruct",
-                dependencies=_deps(runtime_artifact_evidence_producer=observer),
-            )
+    def test_producer_error_is_a_blocking_evaluation_outcome(self):
+        observer = mock.Mock(side_effect=RuntimeObservationError("could not launch"))
+        result = self.evaluate("CPU", runtime_artifact_evidence_producer=observer)
+        observer.assert_called_once()
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("could not launch", result.blocking_outcome)
+        self.assertIsNone(result.runtime_artifact_evidence)
+        self.assertEqual(uc.to_admission(result).status, "blocked")
 
     def test_observation_disabled_skips_observer_and_sends_none(self):
-        """Opt-out: no physical runtime observation happens at all."""
-        observer = mock.Mock(return_value=_evidence(ArtifactObservation.POSITIVE))
-        captured = {}
-
-        def evaluate_fn(**kwargs):
-            captured.update(kwargs)
-            return "EVAL-SENTINEL"
-
-        result = uc.evaluate_model_compatibility(
-            "qwen2.5-coder-7b-instruct",
-            dependencies=_deps(
-                runtime_artifact_evidence_producer=observer,
-                observe_runtime_artifact=False,
-                evaluate_fn=evaluate_fn,
-            ),
-        )
-        observer.assert_not_called()
-        self.assertIsNone(captured["runtime_artifact_evidence"])
-        self.assertEqual(result.status, "evaluated")
-
-
-class BackendSelectionTests(unittest.TestCase):
-    """Explicit backend selection: declared knowledge only, no assumptions."""
-
-    def _evaluate(self, backend):
         observer = mock.Mock()
-        result = uc.evaluate_model_compatibility(
-            "qwen2.5-coder-7b-instruct",
-            backend=backend,
-            dependencies=_deps(
-                evaluate_fn=None,
-                runtime_artifact_evidence_producer=observer,
-                observe_runtime_artifact=False,
-            ),
+        result = self.evaluate(
+            "CPU", runtime_artifact_evidence_producer=observer,
+            observe_runtime_artifact=False,
         )
-        return result, observer
-
-    def test_explicit_backend_projects_declared_knowledge(self):
-        result, observer = self._evaluate("CPU")
-        self.assertEqual(result.status, "evaluated")
-        # N-4 canonization: "CPU" -> "cpu", then exact membership against the
-        # declared (empty-scope) llama.cpp backend knowledge.
-        self.assertEqual(result.evaluation.context.backend, "cpu")
-        self.assertIs(
-            _status(result.evaluation, "runtime backend support"),
-            CheckStatus.PASSED,
-        )
-        # No physical observation happened; the runtime-artifact check stays
-        # UNKNOWN with no observed value.
         observer.assert_not_called()
-        self.assertIs(
-            _status(result.evaluation, "runtime artifact support"),
-            CheckStatus.UNKNOWN,
+        self.assertIsNone(result.runtime_artifact_evidence)
+        self.assertEqual(result.status, "evaluated")
+
+
+class BackendSelectionTests(ManagedGGUFTests):
+    def test_explicit_backend_projects_declared_knowledge(self):
+        observer = mock.Mock()
+        result = self.evaluate(
+            "CPU", runtime_artifact_evidence_producer=observer,
+            observe_runtime_artifact=False,
         )
+        self.assertEqual(result.status, "evaluated")
+        self.assertEqual(result.evaluation.context.backend, "cpu")
+        self.assertIs(_status(result.evaluation, "runtime backend support"), CheckStatus.PASSED)
+        observer.assert_not_called()
         artifact_check = next(
             check for check in result.evaluation.result.checks
             if check.name == "runtime artifact support"
         )
+        self.assertIs(artifact_check.status, CheckStatus.UNKNOWN)
         self.assertIsNone(artifact_check.observed)
-        # Selecting a backend does not convert the honest unknowns of this
-        # evaluation (no physical GGUF evidence here -> architecture UNKNOWN):
-        # the aggregation rules are untouched.
-        self.assertIs(
-            result.evaluation.result.status,
-            CompatibilityStatus.INSUFFICIENT_EVIDENCE,
-        )
+        self.assertEqual(_verdict_value(uc.to_admission(result)), "insufficient_evidence")
 
     def test_unlisted_backend_is_unknown_never_failed(self):
-        result, _ = self._evaluate("Metal")
-        # Outside the N-4 table -> None -> UNKNOWN; never FAILED, never PASSED.
+        result = self.evaluate("Metal", observe_runtime_artifact=False)
         self.assertIsNone(result.evaluation.context.backend)
-        self.assertIs(
-            _status(result.evaluation, "runtime backend support"),
-            CheckStatus.UNKNOWN,
+        self.assertIs(_status(result.evaluation, "runtime backend support"), CheckStatus.UNKNOWN)
+
+
+class DeviceSelectionTests(ManagedGGUFTests):
+    def _capture_target(self, backend=None, **options):
+        observer = mock.Mock(return_value=None)
+        result = self.evaluate(
+            backend, runtime_artifact_evidence_producer=observer, **options
         )
-
-
-class DeviceSelectionTests(unittest.TestCase):
-    """Explicit runtime_artifact_device selection for evidence producers."""
-
-    def _capture_device(self, backend=None, **deps_overrides):
-        captured = {}
-
-        def producer(**kwargs):
-            captured.update(kwargs)
-            return _evidence(ArtifactObservation.POSITIVE)
-
-        def evaluate_fn(**kwargs):
-            return "EVAL-SENTINEL"
-
-        result = uc.evaluate_model_compatibility(
-            "qwen2.5-coder-7b-instruct",
-            backend=backend,
-            dependencies=_deps(
-                runtime_artifact_evidence_producer=producer,
-                evaluate_fn=evaluate_fn,
-                **deps_overrides,
-            ),
-        )
-        return captured, result
-
-    def test_explicit_device_gpu_is_passed_to_producer(self):
-        captured, result = self._capture_device(
-            runtime_artifact_device="GPU",
-        )
-        self.assertEqual(captured["device"], "GPU")
         self.assertEqual(result.status, "evaluated")
+        observer.assert_called_once()
+        return observer.call_args.kwargs["target"]
+
+    def test_explicit_device_vulkan_is_passed_to_producer(self):
+        target = self._capture_target("Vulkan", runtime_artifact_device="Vulkan1")
+        self.assertEqual((target.backend, target.device), ("vulkan", "Vulkan1"))
 
     def test_explicit_device_cpu_is_passed_to_producer(self):
-        captured, result = self._capture_device(
-            runtime_artifact_device="CPU",
+        target = self._capture_target("CPU", runtime_artifact_device="none")
+        self.assertEqual((target.backend, target.device), ("cpu", "none"))
+
+    def test_no_device_with_runtimeidentity_no_backend_argument_skips_observer(self):
+        observer = mock.Mock()
+        identity = SimpleNamespace(
+            name="llama.cpp", compatibility_names=(),
+            executable_path=str(self.executable),
         )
-        self.assertEqual(captured["device"], "CPU")
+        result = self.evaluate("CPU", capability=identity, runtime_artifact_evidence_producer=observer)
+        observer.assert_not_called()
+        self.assertIsNone(result.runtime_artifact_evidence)
         self.assertEqual(result.status, "evaluated")
 
-    def test_no_device_with_runtimeidentity_no_backend_argument_is_none(self):
-        from types import SimpleNamespace
-
-        identity = SimpleNamespace(name="openvino", compatibility_names=())
-
-        captured, result = self._capture_device(
-            capability=identity,
-        )
-        self.assertIsNone(captured["device"])
-        self.assertEqual(result.status, "evaluated")
-
-    def test_llama_cpp_gpu_preserves_backend_argument_when_no_explicit_device(self):
-        capability = RuntimeCapability(
-            name="llama.cpp CLI",
-            executable_path="/usr/bin/fake",
-            version="v1",
-            supported_formats=("GGUF",),
-            supported_backends=("CPU", "GPU"),
-            prompt_input_modes=(PromptInputMode.ARGUMENT,),
-            supports_one_shot=True,
-            available=True,
-            compatibility_names=("llama.cpp",),
-            backend_arguments=(("GPU", "GPU0"),),
-        )
-
-        captured, result = self._capture_device(
-            capability=capability,
-            backend="GPU",
-        )
-        # backend_argument("GPU") returns "GPU0"
-        self.assertEqual(captured["device"], "GPU0")
+    def test_llama_cpp_vulkan_preserves_backend_argument_when_no_explicit_device(self):
+        self.assertEqual(self._capture_target("Vulkan").device, "Vulkan0")
 
     def test_llama_cpp_cpu_preserves_backend_argument_when_no_explicit_device(self):
-        capability = RuntimeCapability(
-            name="llama.cpp CLI",
-            executable_path="/usr/bin/fake",
-            version="v1",
-            supported_formats=("GGUF",),
-            supported_backends=("CPU",),
-            prompt_input_modes=(PromptInputMode.ARGUMENT,),
-            supports_one_shot=True,
-            available=True,
-            compatibility_names=("llama.cpp",),
-            backend_arguments=(("CPU", "none"),),
-        )
-
-        captured, result = self._capture_device(
-            capability=capability,
-            backend="CPU",
-        )
-        # backend_argument("CPU") returns "none"
-        self.assertEqual(captured["device"], "none")
+        self.assertEqual(self._capture_target("CPU").device, "none")
 
     def test_explicit_device_takes_priority_over_backend_argument(self):
-        capability = RuntimeCapability(
-            name="llama.cpp CLI",
-            executable_path="/usr/bin/fake",
-            version="v1",
-            supported_formats=("GGUF",),
-            supported_backends=("CPU", "GPU"),
-            prompt_input_modes=(PromptInputMode.ARGUMENT,),
-            supports_one_shot=True,
-            available=True,
-            compatibility_names=("llama.cpp",),
-            backend_arguments=(("GPU", "GPU0"),),
+        target = self._capture_target("Vulkan", runtime_artifact_device="Vulkan2")
+        self.assertEqual(target.device, "Vulkan2")
+
+    def test_unsealed_evidence_is_rejected_with_explicit_device(self):
+        observer = mock.Mock(return_value=_evidence(ArtifactObservation.POSITIVE))
+        result = self.evaluate(
+            "CPU", runtime_artifact_evidence_producer=observer,
+            runtime_artifact_device="none",
         )
-
-        captured, result = self._capture_device(
-            capability=capability,
-            backend="GPU",
-            runtime_artifact_device="Vulkan0",
-        )
-        # Explicit device wins over backend_argument("GPU") -> "GPU0"
-        self.assertEqual(captured["device"], "Vulkan0")
-
-    def test_evidence_reaches_evaluation_with_explicit_device(self):
-        """The evidence object reaches evaluate_fn unchanged when explicit device is set."""
-        sentinel = _evidence(ArtifactObservation.POSITIVE)
-        captured = {}
-
-        producer = mock.Mock(return_value=sentinel)
-
-        def evaluate_fn(**kwargs):
-            captured["runtime_artifact_evidence"] = kwargs[
-                "runtime_artifact_evidence"
-            ]
-            return "EVAL-SENTINEL"
-
-        result = uc.evaluate_model_compatibility(
-            "qwen2.5-coder-7b-instruct",
-            dependencies=_deps(
-                runtime_artifact_evidence_producer=producer,
-                evaluate_fn=evaluate_fn,
-                runtime_artifact_device="GPU",
-            ),
-        )
-        producer.assert_called_once()
-        self.assertEqual(producer.call_args.kwargs["device"], "GPU")
-        evidence = captured["runtime_artifact_evidence"]
-        self.assertIsNotNone(evidence)
-        self.assertIs(evidence, sentinel)
-        self.assertEqual(result.status, "evaluated")
+        observer.assert_called_once()
+        self.assertEqual(observer.call_args.kwargs["target"].device, "none")
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("no verified provenance", result.blocking_outcome)
+        self.assertIsNone(result.runtime_artifact_evidence)
 
 
 if __name__ == "__main__":

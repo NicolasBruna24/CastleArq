@@ -312,6 +312,8 @@ class RuntimeMetricSource(str, Enum):
     """Origin of optional runtime-reported performance metrics."""
 
     LLAMA_HUMAN_OUTPUT = "llama_human_output"
+    LLAMA_SERVER_JSON = "llama_server_json"
+    OPENVINO_GENAI = "openvino_genai"
     UNAVAILABLE = "unavailable"
 
 
@@ -326,15 +328,27 @@ class RuntimeMetrics:
     load_time_seconds: float | None = None
     total_time_seconds: float | None = None
     source: RuntimeMetricSource = RuntimeMetricSource.UNAVAILABLE
+    generation_time_seconds: float | None = None
+    input_tokens: int | None = None
+    ttft_seconds: float | None = None
+    tpot_seconds: float | None = None
+    inference_time_seconds: float | None = None
+    request_time_seconds: float | None = None
 
     def __post_init__(self) -> None:
         _validate_metric_value("prompt_tokens", self.prompt_tokens, int)
         _validate_metric_value("generated_tokens", self.generated_tokens, int)
+        _validate_metric_value("input_tokens", self.input_tokens, int)
         for name, value in (
             ("prompt_tokens_per_second", self.prompt_tokens_per_second),
             ("generation_tokens_per_second", self.generation_tokens_per_second),
+            ("generation_time_seconds", self.generation_time_seconds),
             ("load_time_seconds", self.load_time_seconds),
             ("total_time_seconds", self.total_time_seconds),
+            ("ttft_seconds", self.ttft_seconds),
+            ("tpot_seconds", self.tpot_seconds),
+            ("inference_time_seconds", self.inference_time_seconds),
+            ("request_time_seconds", self.request_time_seconds),
         ):
             _validate_metric_value(name, value, (int, float))
         if not isinstance(self.source, RuntimeMetricSource):

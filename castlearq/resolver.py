@@ -85,6 +85,8 @@ class ModelArtifactResolver:
         *,
         quantization: str | None = None,
         filename: str | None = None,
+        artifact_id: str | None = None,
+        content_id: str | None = None,
     ) -> ResolvedModelArtifact:
         model = next((item for item in self.models if item.model_id == model_id), None)
         if model is None:
@@ -99,7 +101,9 @@ class ModelArtifactResolver:
                     resolve_model_for_evaluation,
                 )
             except Exception:
-                return self._resolve_imported(model_id, quantization, filename)
+                return self._resolve_imported(
+                    model_id, quantization, filename, artifact_id, content_id
+                )
             try:
                 admitted = resolve_model_for_evaluation(model_id)
             except AdmittedMaterialConflictError as error:
@@ -108,7 +112,9 @@ class ModelArtifactResolver:
                 # imported-label fallback, preserving curated/imported paths.
                 raise ModelArtifactResolutionError(str(error)) from error
             except AdmittedResolutionError:
-                return self._resolve_imported(model_id, quantization, filename)
+                return self._resolve_imported(
+                    model_id, quantization, filename, artifact_id, content_id
+                )
             if admitted.from_admitted:
                 model = admitted.model
             else:
@@ -116,18 +122,32 @@ class ModelArtifactResolver:
                 # imported artifact by its sanitized label. This fallback only
                 # ever runs once the catalog lookup has already failed, so the
                 # catalog path above is untouched.
-                return self._resolve_imported(model_id, quantization, filename)
+                return self._resolve_imported(
+                    model_id, quantization, filename, artifact_id, content_id
+                )
 
         matching = [
             entry
             for entry in self.model_store.list_artifacts(verify=True)
             if entry.artifact is not None
             and entry.artifact.model_id == model.model_id
+            and entry.artifact.backend == "gguf"
         ]
         if not matching:
             raise ModelArtifactResolutionError(
                 f"No local artifact is installed for model: {model_id}"
             )
+
+        if artifact_id is not None or content_id is not None:
+            matching = [
+                entry for entry in matching
+                if (artifact_id is None or entry.artifact.artifact_id == artifact_id)
+                and (content_id is None or entry.artifact.content_id == content_id)
+            ]
+            if not matching:
+                raise ModelArtifactResolutionError(
+                    f"No artifact matches the requested identifiers for model: {model_id}"
+                )
 
         incomplete = [entry for entry in matching if entry.state == ArtifactState.DOWNLOADING]
         if incomplete:
@@ -162,12 +182,14 @@ class ModelArtifactResolver:
             )
 
         candidates = [entry.artifact for entry in usable if entry.artifact is not None]
-        try:
-            selected = select_artifact(
-                candidates,
-                quantization=quantization,
-                filename=filename,
+
+        if (artifact_id is not None or content_id is not None) and len(candidates) > 1:
+            raise ModelArtifactResolutionError(
+                f"Ambiguous artifact resolution for model {model_id}: "
+                "multiple candidates match the specified identifiers"
             )
+        try:
+            selected = select_artifact(candidates, quantization=quantization, filename=filename)
         except ArtifactSelectionError as error:
             raise ModelArtifactResolutionError(str(error)) from error
 
@@ -186,6 +208,8 @@ class ModelArtifactResolver:
         label: str,
         quantization: str | None,
         filename: str | None,
+        artifact_id: str | None = None,
+        content_id: str | None = None,
     ) -> ResolvedModelArtifact:
         """Resolve a locally imported artifact by its sanitized label.
 
@@ -229,25 +253,33 @@ class ModelArtifactResolver:
                 continue
             if artifact.model_id != sanitized:
                 continue
-            # Reuse the store's own state validation. An imported artifact is
-            # held to exactly the same safety conditions as a catalog one.
+            if artifact.backend != "gguf":
+                continue
+            if artifact_id is not None and artifact.artifact_id != artifact_id:
+                continue
+            if content_id is not None and artifact.content_id != content_id:
+                continue
             if entry.state in {ArtifactState.VERIFIED, ArtifactState.DOWNLOADED}:
-                candidates.append((artifact, entry.manifest_path))
+                verified = self.model_store.inspect_manifest(entry.manifest_path, verify=True)
+                if verified.state is ArtifactState.VERIFIED and verified.artifact == artifact:
+                    candidates.append((artifact, verified.manifest_path))
 
         if not candidates:
             raise ModelArtifactResolutionError(
                 f"Model not found in the local catalog: {label}"
             )
 
+        if (artifact_id is not None or content_id is not None) and len(candidates) > 1:
+            raise ModelArtifactResolutionError(
+                f"Ambiguous artifact resolution for label {label}: "
+                "multiple candidates match the specified identifiers"
+            )
         try:
             selected = select_artifact(
-                [artifact for artifact, _ in candidates],
-                quantization=quantization,
-                filename=filename,
+                [artifact for artifact, _ in candidates], quantization=quantization, filename=filename,
             )
         except ArtifactSelectionError as error:
             raise ModelArtifactResolutionError(str(error)) from error
-
         selected_manifest = next(
             manifest for artifact, manifest in candidates if artifact is selected
         )

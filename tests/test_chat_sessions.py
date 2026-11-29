@@ -1527,7 +1527,7 @@ class ServiceTests(unittest.TestCase):
             opened = rs.open_chat_session("logical-id", dependencies=deps)
         self.assertEqual(opened.model_id, "logical-id")
         rc.return_value.resolve.assert_called_once_with(
-            "logical-id", quantization=None, filename=None)
+            "logical-id", quantization=None, filename=None, artifact_id=None, content_id=None)
 
     def test_open_gguf_requests_cpu_and_launches_selected_cpu_target(self):
         from castlearq import run_service as rs

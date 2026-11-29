@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -78,6 +79,53 @@ class _Reader:
 
 def read_architecture_evidence(path: str | Path) -> GGUFArchitectureEvidence:
     """Read only the exact GGUF `general.architecture` string."""
+    return GGUFArchitectureEvidence(architecture_raw=_read_metadata_string(path, "general.architecture"))
+
+
+def has_chat_template(path: str | Path) -> bool:
+    """Check for the default chat template that llama.cpp loads from the GGUF."""
+    template = _read_metadata_string(path, "tokenizer.chat_template")
+    return bool(template and template.strip())
+
+
+def read_context_length(path: str | Path) -> int | None:
+    """Read the positive context length declared for this GGUF's architecture."""
+    architecture = None
+    declarations = {}
+    for key, value_type, value in _metadata_fields(path):
+        if key == "general.architecture":
+            if architecture is not None or not isinstance(value, str):
+                raise GGUFReadError("invalid GGUF architecture")
+            architecture = value
+        elif key.endswith(".context_length"):
+            if key in declarations:
+                raise GGUFReadError("duplicate GGUF context length")
+            declarations[key] = (value_type, value)
+    declaration = declarations.get(f"{architecture}.context_length") if architecture else None
+    if declaration is None:
+        return None
+    value_type, value = declaration
+    if value_type not in (4, 10):
+        raise GGUFReadError("GGUF context length must be an unsigned integer")
+    length = int.from_bytes(value, "little")
+    if length <= 0:
+        raise GGUFReadError("GGUF context length must be positive")
+    return length
+
+
+def _read_metadata_string(path: str | Path, field: str) -> str | None:
+    found = None
+    for key, _, value in _metadata_fields(path):
+        if key == field:
+            if not isinstance(value, str):
+                raise GGUFReadError(f"{field} is not a string")
+            if found is not None:
+                raise GGUFReadError(f"duplicate GGUF metadata: {field}")
+            found = value
+    return found
+
+
+def _metadata_fields(path: str | Path) -> Iterator[tuple[str, int, object]]:
     try:
         with Path(path).open("rb") as stream:
             reader = _Reader(stream)
@@ -90,15 +138,9 @@ def read_architecture_evidence(path: str | Path) -> GGUFArchitectureEvidence:
             metadata_count = reader.u64()
             if metadata_count > 1 << 20:
                 raise GGUFReadError("unsafe GGUF metadata count")
-            found: str | None = None
             for _ in range(metadata_count):
                 key = reader.string()
                 value_type = reader.u32()
-                value = reader.value(value_type)
-                if key == "general.architecture":
-                    if not isinstance(value, str):
-                        raise GGUFReadError("general.architecture is not a string")
-                    found = value
-            return GGUFArchitectureEvidence(architecture_raw=found)
+                yield key, value_type, reader.value(value_type)
     except OSError as error:
         raise GGUFReadError("cannot open GGUF") from error

@@ -40,7 +40,7 @@ from castlearq.execute_model import (
     execute_model,
 )
 from castlearq.runner import ModelRunner
-from castlearq.runtime_artifact_evidence import ArtifactObservation, RuntimeArtifactEvidence
+from tests.evaluation_fixtures import controlled_gguf_load
 
 
 def _gguf(entries=(), *, version=3, magic=b"GGUF"):
@@ -63,6 +63,9 @@ class ImportedExecutionFlowTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
+        self.runtime = self.root / "llama"
+        self.runtime.write_bytes(b"controlled runtime")
+        self.runtime.chmod(0o700)
         self.store = ModelStore(self.root / "models")
         self.importer = LocalArtifactImporter(self.store)
         self.sources = self.root / "sources"
@@ -84,7 +87,7 @@ class ImportedExecutionFlowTests(unittest.TestCase):
     def _capability(self):
         return RuntimeCapability(
             name="llama.cpp CLI",
-            executable_path="/fake/llama",
+            executable_path=str(self.runtime),
             version="v1",
             supported_formats=("GGUF",),
             supported_backends=("CPU",),
@@ -92,19 +95,10 @@ class ImportedExecutionFlowTests(unittest.TestCase):
             supports_one_shot=True,
             available=True,
             compatibility_names=("llama.cpp",),
+            backend_arguments=(("CPU", "none"),),
         )
 
     def _evaluate_imported(self, label):
-        evidence = RuntimeArtifactEvidence(
-            runtime_identity="/fake/llama",
-            runtime_version="v1",
-            artifact_reference="test-artifact",
-            artifact_format="GGUF",
-            artifact_architecture="qwen2",
-            backend="CPU",
-            observation=ArtifactObservation.POSITIVE,
-            provenance="test fixture",
-        )
         return evaluate_model_compatibility(
             label,
             backend="CPU",
@@ -114,7 +108,7 @@ class ImportedExecutionFlowTests(unittest.TestCase):
                 capability=self._capability(),
                 registry=INITIAL_KNOWLEDGE_REGISTRY,
                 integrate_fn=lambda: IntegrationResult(),
-                runtime_artifact_evidence_producer=lambda **_kwargs: evidence,
+                runtime_artifact_evidence_producer=controlled_gguf_load(),
             ),
         )
 

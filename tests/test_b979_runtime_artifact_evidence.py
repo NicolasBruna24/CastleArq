@@ -177,9 +177,9 @@ class OpenVINOEvidenceTests(unittest.TestCase):
         core = Mock()
         core.read_model.return_value = "model"
         self._install_openvino(core)
-        result = observe_openvino_compile(artifact_path=self.path, artifact_reference="ov-model-001", device="GPU")
+        result = observe_openvino_compile(artifact_path=self.path, artifact_reference="ov-model-001", device="CPU")
         self.assertIs(result.observation, ArtifactObservation.POSITIVE)
-        core.compile_model.assert_called_once_with("model", device_name="GPU")
+        core.compile_model.assert_called_once_with("model", device_name="CPU")
 
     def test_reading_compilation_independence(self):
         from castlearq.runtime_artifact_evidence_openvino import observe_openvino_compile, observe_openvino_read
@@ -293,11 +293,11 @@ class OpenVINOEvidenceTests(unittest.TestCase):
         core = Mock()
         core.read_model.return_value = "model"
         self._install_openvino(core)
-        result = observe_openvino_compile(artifact_path=self.path, artifact_reference="ov-model-001", device="GPU")
-        self.assertEqual(result.backend, "GPU")
-        self.assertIn("device=GPU", result.provenance)
+        result = observe_openvino_compile(artifact_path=self.path, artifact_reference="ov-model-001", device="CPU")
+        self.assertEqual(result.backend, "CPU")
+        self.assertIn("device=CPU", result.provenance)
         self.assertNotIn("effective", result.provenance)
-        core.compile_model.assert_called_once_with("model", device_name="GPU")
+        core.compile_model.assert_called_once_with("model", device_name="CPU")
 
     def test_provenance_records_each_operation(self):
         from castlearq.runtime_artifact_evidence_openvino import observe_openvino_compile, observe_openvino_read
@@ -305,11 +305,11 @@ class OpenVINOEvidenceTests(unittest.TestCase):
         core.read_model.return_value = "model"
         self._install_openvino(core)
         read_result = observe_openvino_read(artifact_path=self.path, artifact_reference="ov-model-001", device="CPU")
-        compile_result = observe_openvino_compile(artifact_path=self.path, artifact_reference="ov-model-001", device="GPU")
+        compile_result = observe_openvino_compile(artifact_path=self.path, artifact_reference="ov-model-001", device="CPU")
         self.assertTrue(read_result.provenance.startswith("OpenVINO:read_model"))
         self.assertTrue(compile_result.provenance.startswith("OpenVINO:compile_model"))
         self.assertIn("device=CPU", read_result.provenance)
-        self.assertIn("device=GPU", compile_result.provenance)
+        self.assertIn("device=CPU", compile_result.provenance)
 
     def test_compile_read_failure_keeps_compile_context_and_stage(self):
         from castlearq.runtime_artifact_evidence_openvino import OpenVINORuntimeObservationError, observe_openvino_compile

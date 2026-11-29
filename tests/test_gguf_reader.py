@@ -59,3 +59,18 @@ class GGUFReaderTests(unittest.TestCase):
         data.extend(struct.pack("<I", 99))
         with self.assertRaisesRegex(GGUFReadError, "unsupported"):
             self._read(bytes(data))
+
+    def test_reads_unsigned_context_for_exact_architecture(self):
+        from castlearq.gguf_reader import read_context_length
+
+        data = _gguf((("general.architecture", "llama"),))
+        data = data[:16] + struct.pack("<Q", 3) + data[24:]
+        for key, value in ((b"other.context_length", 1024), (b"llama.context_length", 131072)):
+            data += struct.pack("<Q", len(key)) + key + struct.pack("<II", 4, value)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "context.gguf"
+            path.write_bytes(data)
+            self.assertEqual(read_context_length(path), 131072)
+            path.write_bytes(data[:-4] + struct.pack("<I", 0))
+            with self.assertRaises(GGUFReadError):
+                read_context_length(path)

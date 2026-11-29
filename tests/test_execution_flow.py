@@ -10,12 +10,14 @@ from unittest import mock
 
 from castlearq.compatibility import CompatibilityResult, CompatibilityStatus
 from castlearq.compatibility_evaluator import evaluate as evaluate_strict_facts
-from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult
+from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, to_admission
 from castlearq.execute_model import (
+    ExecuteAdmissionDeniedError,
     ExecuteModelDependencies,
     ExecutionDestinationError,
     ExecutionDestinationErrorCode,
     ExecutePreparationError,
+    _issue_prepared_execute_evaluation,
     execute_model,
 )
 from castlearq.execution import (
@@ -77,7 +79,7 @@ class ExecutionFlowTests(unittest.TestCase):
         self.model = ModelSpec(id="demo", name="Demo")
         self.artifact = ArtifactSpec(
             model_id="demo", source="hf", repository="demo/model",
-            filename="demo.gguf", format="GGUF",
+            filename="demo.gguf", format="GGUF", backend="gguf", content_id="a" * 64,
         )
         self.capability = RuntimeCapability(
             name="llama.cpp CLI",
@@ -270,6 +272,33 @@ class ExecutionFlowTests(unittest.TestCase):
                 "another-model",
                 device="CPU",
                 prepared_evaluation=prepared,
+                dependencies=ChatDependencies(session_factory=launcher),
+            )
+        launcher.assert_not_called()
+
+    def test_chat_rejects_prepared_package_with_admission_for_other_content(self):
+        from castlearq.run_service import ChatDependencies, open_chat_session
+
+        prepared = prepare_execute_evaluation(
+            "demo", backend_preference="CPU", dependencies=self.deps
+        )
+        # Keep the prepared destination and its evidence intact. Issue the
+        # admission from an evaluation of different bytes for the same model.
+        other_artifact = dataclasses.replace(self.artifact, content_id="b" * 64)
+        other_evaluation = dataclasses.replace(prepared.evaluation, artifact=other_artifact)
+        other_admission = to_admission(other_evaluation)
+        self.assertEqual(other_admission.verdict, "compatible")
+        mismatched = _issue_prepared_execute_evaluation(
+            destination=prepared.destination,
+            evaluation=prepared.evaluation,
+            admission=other_admission,
+            policy_diagnostics=prepared.policy_diagnostics,
+            dependencies=self.deps,
+        )
+        launcher = mock.Mock()
+        with self.assertRaisesRegex(ExecuteAdmissionDeniedError, "does not match"):
+            open_chat_session(
+                "demo", prepared_evaluation=mismatched,
                 dependencies=ChatDependencies(session_factory=launcher),
             )
         launcher.assert_not_called()

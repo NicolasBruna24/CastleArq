@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import unittest
 from types import SimpleNamespace
@@ -29,13 +30,13 @@ from castlearq.evaluate_compatibility import EvaluateModelCompatibilityResult, t
 
 # B9.78: strict admission is the mandatory gate for the shared preparation
 # pipeline, so tests exercising preparation supply an admitting signal.
-def _admitting_evaluation():
+def _admitting_evaluation(artifact):
     """Evaluation result that projects to an admitting Admission via to_admission()."""
     from tests.evaluation_fixtures import strict_evaluation
 
     return EvaluateModelCompatibilityResult(
         model_id="test-model",
-        artifact=None,
+        artifact=artifact,
         runtime="llama.cpp CLI",
         capability=None,
         evaluation=strict_evaluation(),
@@ -47,8 +48,6 @@ def _admitting_evaluation():
 
 # B9.78: strict admission is the mandatory gate for the shared preparation
 # pipeline, so tests exercising preparation supply an admitting signal.
-ADMITTING = to_admission(_admitting_evaluation())
-
 from castlearq.models import ArtifactSpec, ArtifactState, ModelSpec
 from castlearq.run_service import prepare as _prepare
 from castlearq.resolver import ResolvedModelArtifact
@@ -103,6 +102,8 @@ def _make_resolved():
         repository="Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
         filename="model.Q4_K_M.gguf",
         format="GGUF",
+        backend="gguf",
+        content_id=hashlib.sha256(b"preparation fixture").hexdigest(),
         quantization="Q4_K_M",
         state=ArtifactState.VERIFIED,
     )
@@ -112,6 +113,7 @@ def _make_resolved():
 class SharedPreparationTests(unittest.TestCase):
     def setUp(self):
         self.model, self.artifact, self.resolved = _make_resolved()
+        self.admission = to_admission(_admitting_evaluation(self.artifact))
         self.exe = Mock()
         self.exe.path = "/models/qwen/model.gguf"
         self.capability = Mock()
@@ -134,7 +136,7 @@ class SharedPreparationTests(unittest.TestCase):
             "castlearq.run_service.ArtifactExecutionPreflight", return_value=self.preflight
         ), patch("castlearq.run_service.RuntimeBackendSelector", return_value=self.selector):
             assess_model.return_value = _compatible(self.model)
-            _prepare(self.model, self.artifact, self.capability, self.model_store, admission=ADMITTING)
+            _prepare(self.model, self.artifact, self.capability, self.model_store, admission=self.admission)
             assess_model.assert_called_once()
 
     def test_prepare_runs_preflight_once(self):
@@ -142,7 +144,7 @@ class SharedPreparationTests(unittest.TestCase):
             "castlearq.run_service.ArtifactExecutionPreflight", return_value=self.preflight
         ), patch("castlearq.run_service.RuntimeBackendSelector", return_value=self.selector):
             assess_model.return_value = _compatible(self.model)
-            _prepare(self.model, self.artifact, self.capability, self.model_store, admission=ADMITTING)
+            _prepare(self.model, self.artifact, self.capability, self.model_store, admission=self.admission)
             self.preflight.validate.assert_called_once_with(self.artifact)
 
     def test_prepare_runs_selection_once(self):
@@ -150,7 +152,7 @@ class SharedPreparationTests(unittest.TestCase):
             "castlearq.run_service.ArtifactExecutionPreflight", return_value=self.preflight
         ), patch("castlearq.run_service.RuntimeBackendSelector", return_value=self.selector):
             assess_model.return_value = _compatible(self.model)
-            _prepare(self.model, self.artifact, self.capability, self.model_store, admission=ADMITTING)
+            _prepare(self.model, self.artifact, self.capability, self.model_store, admission=self.admission)
             self.selector.select.assert_called_once()
 
     def test_prepare_returns_same_target_for_run_and_chat(self):
@@ -160,7 +162,7 @@ class SharedPreparationTests(unittest.TestCase):
             assess_model.return_value = _compatible(self.model)
             preparation = _prepare(
                 self.model, self.artifact, self.capability, self.model_store,
-                admission=ADMITTING,
+                admission=self.admission,
             )
             self.assertEqual(
                 preparation.target,
@@ -196,7 +198,7 @@ class SharedPreparationTests(unittest.TestCase):
             )
             preparation = _prepare(
                 self.model, self.artifact, self.capability, self.model_store,
-                admission=ADMITTING,
+                admission=self.admission,
             )
             self.assertIn("will not fit", preparation.compatibility_warnings)
 
@@ -224,7 +226,7 @@ class SharedPreparationTests(unittest.TestCase):
         with patch("castlearq.main.ModelStore", return_value=self.model_store), patch(
             "castlearq.main.evaluate_model_compatibility"
         ) as evaluate, patch(
-            "castlearq.main.to_admission", return_value=ADMITTING
+            "castlearq.main.to_admission", return_value=self.admission
         ), patch(
             "castlearq.main.detect_llama_capability", return_value=self.capability
         ), patch(

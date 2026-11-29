@@ -68,6 +68,7 @@ from castlearq.main import run_download
 from castlearq.model_identity import logical_model_id, resolve_admitted_model_id
 from castlearq.model_store import ModelStore
 from castlearq.resolver import ModelArtifactResolutionError, ModelArtifactResolver
+from tests.evaluation_fixtures import gguf_header
 
 SRC = "huggingface"
 REPO_A = "someowner/discovered-gguf-a"
@@ -84,8 +85,8 @@ ENV_ROOTS = (
     "CASTLEARQ_ACQUISITION_BINDINGS_ROOT",
 )
 
-#: Fixed local payload; 11 bytes, whose SHA-256 the fake discovery declares.
-PAYLOAD = b"GGUF-fake!!"
+#: Local GGUF metadata with the SHA-256 declared by the fake discovery.
+PAYLOAD = gguf_header("llama")
 PAYLOAD_SHA256 = hashlib.sha256(PAYLOAD).hexdigest()
 
 

@@ -15,6 +15,7 @@
 """Focused tests for SYCL runner dispatch in execute_model (A2.6.5.11-R1)."""
 
 import unittest
+import hashlib
 from unittest.mock import patch, MagicMock
 from types import SimpleNamespace
 
@@ -56,7 +57,10 @@ def _compat(backend="SYCL"):
 
 
 def _artifact():
-    return ArtifactSpec(model_id="m1", source="h", repository="r", filename="m.gguf", format="GGUF")
+    return ArtifactSpec(
+        model_id="m1", source="h", repository="r", filename="m.gguf", format="GGUF",
+        backend="gguf", content_id=hashlib.sha256(b"dispatch fixture").hexdigest(),
+    )
 
 
 def _valid_admission():
@@ -65,7 +69,7 @@ def _valid_admission():
 
     result = EvaluateModelCompatibilityResult(
         model_id="m1",
-        artifact=None,
+        artifact=_artifact(),
         runtime="llama.cpp CLI",
         capability=None,
         evaluation=strict_evaluation(),

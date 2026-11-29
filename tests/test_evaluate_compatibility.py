@@ -18,6 +18,7 @@ from castlearq.compatibility_domain import (
     CompatibilityCondition,
     CompatibilityStatus,
 )
+from castlearq.compatibility_knowledge import KnowledgeRegistry
 from castlearq import evaluate_compatibility as uc
 from castlearq import initial_knowledge as ik
 from castlearq.models import ArtifactSpec, ArtifactState, ModelSpec
@@ -64,8 +65,9 @@ def _artifact(**overrides):
         model_id="qwen2.5-coder-7b-instruct",
         source="huggingface",
         repository="repo",
-        filename="model.gguf",
-        format="GGUF",
+        filename="model.bin",
+        format="Unknown",
+        backend="gguf",
         quantization="Q4_K_M",
         state=ArtifactState.DOWNLOADED,
     )
@@ -134,6 +136,7 @@ class AvailablePolicyTests(unittest.TestCase):
 class SuccessPathTests(unittest.TestCase):
     def test_forwards_same_objects_verbatim(self):
         sentinel = IntegrationResult()
+        registry = KnowledgeRegistry()
         integrate_calls: list = []
         captured: dict = {}
 
@@ -145,7 +148,7 @@ class SuccessPathTests(unittest.TestCase):
             captured.update(kwargs)
             return "EVAL-SENTINEL"
 
-        deps = _deps(integrate_fn=integrate_fn, evaluate_fn=evaluate_fn)
+        deps = _deps(registry=registry, integrate_fn=integrate_fn, evaluate_fn=evaluate_fn)
         result = uc.evaluate_model_compatibility(
             "qwen2.5-coder-7b-instruct", dependencies=deps
         )
@@ -153,7 +156,7 @@ class SuccessPathTests(unittest.TestCase):
         self.assertIs(result.integration, sentinel)
         self.assertIs(captured["result"], sentinel)
         self.assertIs(captured["capability"], deps.capability)
-        self.assertIs(captured["registry"], ik.INITIAL_KNOWLEDGE_REGISTRY)
+        self.assertIs(captured["registry"], registry)
         self.assertIs(captured["spec"], deps.models[0])
         self.assertIsInstance(captured["artifact"], ArtifactSpec)
         self.assertEqual(result.evaluation, "EVAL-SENTINEL")
@@ -188,7 +191,7 @@ class ResolutionFailureTests(unittest.TestCase):
         evaluate_fn.assert_not_called()
 
     def test_artifact_ambiguity_blocks_without_b915(self):
-        second = _artifact(filename="other.gguf", quantization="Q4_K_M")
+        second = _artifact(filename="other.bin", quantization="Q4_K_M")
         store = _FakeStore([_stored(_artifact()), _stored(second)])
         evaluate_fn = mock.Mock()
         result = uc.evaluate_model_compatibility(
@@ -316,7 +319,9 @@ class AdmissionProjectionTests(unittest.TestCase):
 
     def test_missing_or_malformed_result_fails_closed(self):
         self.assertEqual(uc.to_admission(None), uc.EvaluationAdmission("blocked", None))
-        malformed = mock.Mock(status="evaluated", evaluation=mock.Mock(result=None))
+        malformed = mock.Mock(
+            status="evaluated", evaluation=mock.Mock(result=None), artifact=None
+        )
         self.assertEqual(
             uc.to_admission(malformed),
             uc.EvaluationAdmission("evaluated", "insufficient_evidence"),

@@ -58,7 +58,7 @@ class PhysicalObservationTests(unittest.TestCase):
     def _install(self, payload, revision=None):
         spec = ArtifactSpec(
             model_id=self.mid, source=SRC, repository=REPO, filename="m.gguf",
-            format="GGUF", quantization="Q4_K_M", revision=revision,
+            format="GGUF", backend="gguf", quantization="Q4_K_M", revision=revision,
         )
         self.store.save_manifest(spec)
         target = self.store._artifact_directory(spec) / "m.gguf"

@@ -133,6 +133,7 @@ class SharedVocabularyIntegrationTests(unittest.TestCase):
                 repository=QWEN_REPOSITORY,
                 filename="qwen2.5-coder-7b-instruct-q4_k_m.gguf",
                 format="GGUF",
+                backend="gguf",
                 quantization="Q4_K_M",
                 state=ArtifactState.VERIFIED,
             )

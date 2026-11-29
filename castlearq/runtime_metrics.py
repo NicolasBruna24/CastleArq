@@ -13,13 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Parsing of llama.cpp human-readable runtime metrics."""
+"""Normalization of metrics reported by generation runtimes."""
 
+import logging
 import math
 import re
 
 from .execution import RuntimeMetricSource, RuntimeMetrics
 
+_LOG = logging.getLogger(__name__)
 
 _VALUE = r"[^\s\]|]+"
 _METRICS_BLOCK = re.compile(
@@ -74,3 +76,58 @@ def _parse_number(value: str | None) -> float | None:
     except ValueError:
         return None
     return number if math.isfinite(number) and number >= 0 else None
+
+
+def normalize_openvino_chat_metrics(result: object) -> RuntimeMetrics:
+    """Project scalar statistics for one GenAI generate(ChatHistory) call."""
+    try:
+        perf = getattr(result, "perf_metrics", None)
+    except Exception:
+        _LOG.warning("OpenVINO GenAI could not read result.perf_metrics")
+        perf = None
+
+    def read(name: str, *, average: bool = False) -> object:
+        try:
+            getter = getattr(perf, name, None)
+            if getter is not None:
+                value = getter()
+                return getattr(value, "mean", None) if average else value
+        except Exception:
+            _LOG.warning("OpenVINO GenAI metric extraction failed for %s", name)
+        return None
+
+    def tokens(name: str) -> int | None:
+        value = read(name)
+        return value if type(value) is int and 0 <= value <= 2**53 else None
+
+    def mean(name: str, *, unit: float = 1.0) -> float | None:
+        value = read(name, average=True)
+        if type(value) not in (int, float) or not 0 <= value <= 2**53:
+            return None
+        return value * unit
+
+    generated = tokens("get_num_generated_tokens")
+    duration = mean("get_generate_duration", unit=0.001)
+    ttft = mean("get_ttft", unit=0.001)
+    if ttft is not None and duration is not None and ttft > duration:
+        _LOG.warning("OpenVINO GenAI TTFT exceeds the generation duration")
+        ttft = None
+    tpot = mean("get_tpot", unit=0.001)
+    throughput = mean("get_throughput")
+    if generated is not None and generated < 2:
+        tpot = throughput = None
+    if throughput is not None and tpot is not None and (
+        tpot <= 0 or not math.isclose(throughput * tpot, 1.0, rel_tol=1e-5)
+    ):
+        _LOG.warning("OpenVINO GenAI throughput is inconsistent with TPOT")
+        throughput = None
+    return RuntimeMetrics(
+        source=RuntimeMetricSource.OPENVINO_GENAI,
+        input_tokens=tokens("get_num_input_tokens"),
+        generated_tokens=generated,
+        generation_tokens_per_second=throughput if throughput else None,
+        generation_time_seconds=duration,
+        ttft_seconds=ttft,
+        tpot_seconds=tpot if tpot else None,
+        inference_time_seconds=mean("get_inference_duration", unit=0.001),
+    )

@@ -195,14 +195,20 @@ class RuntimeCapabilityTests(unittest.TestCase):
     def test_resolver_preserves_probe_failure_without_claiming_success(self):
         from castlearq.runtimes import RuntimeAvailability, resolve_llama_runtime
 
+        probe = mock.Mock(return_value=RuntimeProbeResult(1, "", "probe failed"))
         with mock.patch("castlearq.runtimes.os.access", return_value=True):
             resolved = resolve_llama_runtime(
                 which=lambda name: "/opt/llama" if name == "llama" else None,
-                run=lambda command: RuntimeProbeResult(1, "", "probe failed"),
+                run=probe,
             )
         self.assertIs(resolved.identity.availability, RuntimeAvailability.FOUND_UNUSABLE)
         self.assertIsNone(resolved.capability)
-        self.assertEqual(resolved.identity.reason, "llama cli version/help probe failed")
+        self.assertEqual(resolved.identity.reason, "llama-server is not invocable")
+        self.assertEqual(probe.call_args_list, [
+            mock.call(("/opt/llama", "cli", "--version")),
+            mock.call(("/opt/llama", "cli", "--help")),
+            mock.call(("/opt/llama", "--help")),
+        ])
 
     def test_resolver_reports_identity_and_capability(self):
         from castlearq.runtimes import RuntimeAvailability, resolve_llama_runtime
@@ -221,14 +227,13 @@ class RuntimeCapabilityTests(unittest.TestCase):
         self.assertIn("CPU", resolved.capability.supported_backends)
 
     def test_failed_probe_is_unavailable(self):
-        def failed_probe(command):
-            return RuntimeProbeResult(1, "", "failed")
-
         capability = detect_llama_capability(
-            which=lambda _: "/opt/llama", run=failed_probe
+            which=lambda name: "/opt/llama" if name == "llama" else None,
+            run=lambda command: RuntimeProbeResult(1, "", "failed"),
         )
         self.assertFalse(capability.available)
-        self.assertEqual(capability.reason, "llama cli version/help probe failed")
+        self.assertEqual(capability.reason, "llama-server is not invocable")
+        self.assertFalse(capability.supports_one_shot)
 
     def test_missing_required_option_is_unavailable(self):
         capability = detect_llama_capability(
