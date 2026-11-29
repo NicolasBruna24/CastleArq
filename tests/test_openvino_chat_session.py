@@ -345,10 +345,13 @@ def test_close_waits_for_running_turn(openvino_environment, monkeypatch):
     assert session._service._pipeline is None and not session.history
 
 
-@pytest.mark.parametrize("scenario", ["before_first", "during", "completion_wins", "sdk_error", "close"])
+@pytest.mark.parametrize(
+    "scenario", ["before_first", "during", "completion_wins", "sdk_error", "close", "shutdown"],
+)
 def test_cancellable_turn_uses_one_operation_and_preserves_confirmed_history(
     openvino_environment, monkeypatch, scenario,
 ):
+    from castlearq.api import _ChatSessionEntry, _ChatSessionRegistry, _OPENVINO_CHAT_MODE
     from castlearq.chat import ChatSessionConfigError, OpenVINOChatTurnCancelled
 
     env = openvino_environment
@@ -396,6 +399,8 @@ def test_cancellable_turn_uses_one_operation_and_preserves_confirmed_history(
     monkeypatch.setattr(pipeline, "generate", generate)
     generating = threading.Thread(target=send)
     closing = threading.Thread(target=session.close)
+    registry = _ChatSessionRegistry()
+    registry.register("session", _ChatSessionEntry(session, "model", mode=_OPENVINO_CHAT_MODE))
     generating.start()
     try:
         assert started.wait(5)
@@ -404,6 +409,11 @@ def test_cancellable_turn_uses_one_operation_and_preserves_confirmed_history(
         if scenario == "close":
             closing.start()
             assert session._closing.wait(5)
+            assert session.request_cancel("target") == "not_active"
+            assert session._service._pipeline is pipeline
+        elif scenario == "shutdown":
+            registry.begin_shutdown()
+            assert registry.is_closing()
             assert session.request_cancel("target") == "not_active"
             assert session._service._pipeline is pipeline
         else:
@@ -428,6 +438,14 @@ def test_cancellable_turn_uses_one_operation_and_preserves_confirmed_history(
             assert session.request_cancel("target") == "not_active"
         elif scenario == "close":
             assert isinstance(outcomes[0], OpenVINOChatTurnCancelled)
+            assert session.state == ChatSessionState.CLOSED
+            assert session._service._pipeline is None
+        elif scenario == "shutdown":
+            assert isinstance(outcomes[0], OpenVINOChatTurnCancelled)
+            assert session.turn_count == 1
+            assert session.history == [("confirmed", "castle")]
+            assert session._service._pipeline is pipeline
+            registry.close_all()
             assert session.state == ChatSessionState.CLOSED
             assert session._service._pipeline is None
         else:

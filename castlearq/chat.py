@@ -371,6 +371,7 @@ class LlamaCppChatSession(ChatSession):
 
         self._state = ChatSessionState.STARTING
         self._state_lock = threading.Lock()
+        self._closing = False
         self._buf = bytearray()
         self._buf_cond = threading.Condition()
         self._err = bytearray()
@@ -476,7 +477,7 @@ class LlamaCppChatSession(ChatSession):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ChatSessionError("prompt must be a non-empty string")
         with self._state_lock:
-            if self._state in (ChatSessionState.CLOSED, ChatSessionState.FAILED):
+            if self._closing or self._state in (ChatSessionState.CLOSED, ChatSessionState.FAILED):
                 raise ChatSessionClosedError("session is closed")
             if self._state != ChatSessionState.READY:
                 raise ChatSessionError(
@@ -487,12 +488,12 @@ class LlamaCppChatSession(ChatSession):
 
         try:
             if self._proc.poll() is not None:
-                self._set_state(ChatSessionState.FAILED)
+                self._fail_turn()
                 raise ChatProcessError("runtime process is no longer running")
             self._proc.stdin.write(prompt.encode("utf-8") + b"\n")  # type: ignore[union-attr]
             self._proc.stdin.flush()  # type: ignore[union-attr]
         except (OSError, ValueError) as error:
-            self._set_state(ChatSessionState.FAILED)
+            self._fail_turn()
             raise ChatProcessError("could not write prompt: %s" % error) from error
 
         with self._buf_cond:
@@ -512,14 +513,12 @@ class LlamaCppChatSession(ChatSession):
             if _is_end_of_turn(txt):
                 break
             if self._proc.poll() is not None:
-                with self._state_lock:
-                    if self._state == ChatSessionState.GENERATING:
-                        self._state = ChatSessionState.FAILED
+                self._fail_turn()
                 raise ChatProcessError(
                     "runtime process ended before turn completed"
                 )
             if time.monotonic() >= deadline:
-                self._set_state(ChatSessionState.FAILED)
+                self._fail_turn()
                 raise ChatSessionError("timed out waiting for the turn to complete")
             time.sleep(0.02)
 
@@ -534,9 +533,16 @@ class LlamaCppChatSession(ChatSession):
             metrics=metrics,
         )
         with self._state_lock:
+            if self._closing:
+                raise ChatProcessError("runtime session closed before turn was committed")
             self._turns.append(turn)
             self._state = ChatSessionState.READY
         return turn
+
+    def _fail_turn(self) -> None:
+        with self._state_lock:
+            if self._state == ChatSessionState.GENERATING and not self._closing:
+                self._state = ChatSessionState.FAILED
 
     def cancel(self) -> None:
         with self._state_lock:
@@ -575,6 +581,7 @@ class LlamaCppChatSession(ChatSession):
 
     def close(self) -> None:
         with self._state_lock:
+            self._closing = True
             state = self._state
         if state == ChatSessionState.CLOSED:
             self._join_readers()
@@ -791,9 +798,13 @@ class OpenVINOChatSession(ChatSession):
             if self._active_operation is not None:
                 self._active_operation[1].set()
 
-    def close(self) -> None:
+    def begin_shutdown(self) -> None:
+        """Request cooperative cancellation while the handler owns the result."""
         self._closing.set()
         self.cancel()
+
+    def close(self) -> None:
+        self.begin_shutdown()
         with self._lock:
             if self.state is ChatSessionState.CLOSED:
                 return

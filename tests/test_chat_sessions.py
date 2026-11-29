@@ -23,6 +23,7 @@ no runtime is executed and no model is needed.
 from __future__ import annotations
 import http.client
 import json
+from socketserver import ThreadingMixIn
 import threading
 import time
 import unittest
@@ -1121,18 +1122,13 @@ class ChatTurnLifecycleTests(AdmissionDefault):
         self.assertIn("not found", loser[2].decode())
 
     def test_shutdown_closes_sessions_with_an_inflight_turn(self):
-        """Shutdown during a turn: one close, no deadlock, slot released.
+        """Close the active runtime before joining its request handler."""
+        class CloseGate(threading.Event):
+            def wait(self, timeout=None):
+                # The double may finish only when the test or close() releases it.
+                return super().wait()
 
-        ``TurnSession.close()`` shuts the runtime down mid-turn, so the
-        in-flight ``send()`` fails with the ``ChatProcessError`` the real
-        ``LlamaCppChatSession`` raises when it detects its dead process. The
-        handler maps that to 503 (runtime failure), never to the 409 used for
-        a busy/closed session -- the double no longer answers 409 by accident.
-        In the real race the runtime could also finish the turn just before
-        dying, which would legitimately produce 200 with a counted turn; that
-        branch is not asserted here.
-        """
-        gate = threading.Event()
+        gate = CloseGate()
         tracker = ConcurrencyTracker()
         session = TurnSession(gate=gate, tracker=tracker)
         registry = _ChatSessionRegistry()
@@ -1150,10 +1146,23 @@ class ChatTurnLifecycleTests(AdmissionDefault):
             self.assertTrue(tracker.entered.wait(timeout=10))
             self.assertEqual(session.state.value, "generating")  # turn in flight
             self.assertEqual(session.generations, 1)
-            # Shutdown must return promptly even with a turn in flight.
+            original_server_close = ThreadingMixIn.server_close
+            closed_before_join = []
+
+            def join_handlers(server):
+                closed_before_join.append(session.closed and gate.is_set())
+                # Release on regression too, so the test fails without hanging.
+                gate.set()
+                original_server_close(server)
+
             harness.server.shutdown()
-            harness.server.server_close()
+            with mock.patch.object(ThreadingMixIn, "server_close", join_handlers):
+                harness.server.server_close()
+            harness.thread.join(timeout=10)
             worker.join(timeout=10)
+            self.assertEqual(closed_before_join, [True])
+            self.assertFalse(harness.thread.is_alive())
+            self.assertEqual(harness.server.fileno(), -1)
             self.assertFalse(worker.is_alive(), "shutdown must not deadlock")
             self.assertEqual(session.close_count, 1)   # closed exactly once
             self.assertEqual(len(registry), 0)         # registry drained
@@ -1165,6 +1174,7 @@ class ChatTurnLifecycleTests(AdmissionDefault):
             self.assertEqual(session.turns, [])        # turn_count untouched
             self.assertIn(session.state.value, ("closed", "failed"))
         finally:
+            gate.set()
             harness.stop()
 
 

@@ -88,7 +88,7 @@ Block 3.3 (lifecycle hardening, shutdown gate):
   closes the just-launched session immediately (503). No session or runtime
   can outlive the shutdown as an orphan, and once the gate is set no new
   session can ever be registered (create answers 503 "server is shutting
-  down"). ``close_all()`` never waits for in-flight turns.
+  down"). Shutdown signals chat sessions before joining in-flight handlers.
 
 Block 3.4 (contract & reliability hardening):
 
@@ -964,7 +964,7 @@ class _ChatSessionRegistry:
             entry = self._sessions.get(session_id)
             if entry is None:
                 raise _ChatSessionNotFound(session_id)
-            if self._closing and entry.mode == _OBSERVED_CHAT_MODE:
+            if self._closing:
                 raise _ChatRegistryClosing()
             if not entry.turn_lock.acquire(blocking=False):
                 raise _ChatSessionBusy(session_id)
@@ -1007,7 +1007,7 @@ class _ChatSessionRegistry:
         """
         with self._lock:
             entry = self._sessions.get(session_id)
-            if entry is None:
+            if self._closing or entry is None:
                 raise _ChatSessionNotFound(session_id)
             if not entry.turn_lock.acquire(blocking=False):
                 raise _ChatSessionBusy(session_id)
@@ -1018,15 +1018,25 @@ class _ChatSessionRegistry:
                 del self._sessions[session_id]
             return entry
 
-    def stop_observed_for_shutdown(self) -> None:
+    def begin_shutdown(self) -> None:
+        """Release turns that need a shutdown signal before handlers can finish."""
         with self._lock:
             self._closing = True
-            sessions = [entry.session for entry in self._sessions.values() if entry.mode == _OBSERVED_CHAT_MODE]
-        for session in sessions:
+            legacy_ids = [sid for sid, entry in self._sessions.items() if entry.mode is None]
+            legacy = [self._sessions.pop(sid) for sid in legacy_ids]
+            retained = list(self._sessions.values())
+
+        # Legacy GGUF has no cooperative operation. Detach it before closing.
+        # Keep the other entries until after the join, including observed
+        # runtimes whose process exit still needs to be confirmed.
+        for entry in (*legacy, *retained):
             try:
-                session.close()
+                if entry.mode == _OPENVINO_CHAT_MODE:
+                    entry.session.begin_shutdown()
+                else:
+                    entry.session.close()
             except Exception:
-                _LOG.exception("Observed GGUF runtime shutdown was not confirmed")
+                _LOG.exception("Chat session shutdown could not be initiated")
 
     def close_all(self) -> None:
         """Close every registered session; one bad session never blocks others.
@@ -3335,17 +3345,12 @@ class _APIServer(ThreadingHTTPServer):
         self._openvino_lock = threading.Lock()
 
     def server_close(self) -> None:
-        # Request termination of owned observed servers before joining handlers.
-        # Remaining shutdown order:
-        #   1. Close the listening socket and wait for every in-flight handler
-        #      (ThreadingMixIn.server_close with block_on_close=True).
-        #   2. Close the shared OpenVINO service (releases LLMPipeline +
-        #      GPU resources).
-        #   3. Close live chat sessions.
-        # A failure anywhere below must never prevent the remaining steps.
+        # Stop accepting chat work and release blocked turns before the
+        # socketserver join. Keep shared services and retained sessions alive
+        # until handlers can finish writing their terminal responses.
         registry = self._chat_registry
         if registry is not None:
-            registry.stop_observed_for_shutdown()
+            registry.begin_shutdown()
         super().server_close()
         service = self._openvino_service
         if service is not None:

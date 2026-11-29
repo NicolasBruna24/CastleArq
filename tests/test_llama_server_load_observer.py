@@ -1854,7 +1854,7 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         handler, _, registry, sid = self.cancellable_http_fixture()
         entry = registry.get(sid)
         self.assertIsNotNone(entry)
-        registry.stop_observed_for_shutdown()
+        registry.begin_shutdown()
         self.assertTrue(registry.is_closing())
         self.assertEqual(entry.session.state.value, "closed")
         handler._read_json_body.return_value = {"prompt": "blocked"}
