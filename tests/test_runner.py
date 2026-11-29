@@ -18,8 +18,10 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
+from unittest.mock import patch
 
 from castlearq.execution import (
     ExecutableArtifact,
@@ -29,7 +31,14 @@ from castlearq.execution import (
     RuntimeMetricSource,
 )
 from castlearq.models import ArtifactSpec, ArtifactState
+from castlearq.offload_evidence import SUPPORTED_RUNTIME_VERSION_LLAMA_090
 from castlearq.runner import LlamaCppRunner
+from castlearq.runtime_devices import (
+    DeviceIdentityStatus,
+    PhysicalDeviceIdentity,
+    RuntimeDevice,
+    verify_device_pci_identity,
+)
 from castlearq.runtimes import PromptInputMode, RuntimeCapability
 
 
@@ -84,7 +93,8 @@ class RunnerTests(unittest.TestCase):
             [
                 str(self.executable), "cli", "--simple-io", "--model", str(self.model),
                 "--device", "Vulkan0", "--prompt", self.request.prompt,
-                "--single-turn",
+                "--single-turn", "--gpu-layers", "all",
+                "-lv", "4",
             ],
         )
         self.assertIs(process.call_args.kwargs["shell"], False)
@@ -97,6 +107,27 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("--perf", argv)
         self.assertNotIn("--log-jsonl", argv)
         self.assertNotIn("--output", argv)
+
+    def test_vulkan_target_device_is_preserved_with_explicit_full_offload(self):
+        device = RuntimeDevice("Vulkan1", "Vulkan", "Intel BMG G31")
+        capability = replace(
+            self.capability,
+            devices=(RuntimeDevice("Vulkan0", "Vulkan", "Other GPU"), device),
+        )
+        target = ExecutionTarget(
+            "llama.cpp CLI", "Vulkan", requested_device_argument="Vulkan1",
+            runtime_device=device,
+        )
+        process = Mock(return_value=Mock(returncode=0, stdout="out", stderr=""))
+        runner = LlamaCppRunner(capability, process)
+        request = ExecutionRequest(self.spec, "hello", target)
+        result = runner.run(self.artifact, target, request)
+        self.assertTrue(result.success)
+        argv = process.call_args.args[0]
+        self.assertEqual(argv[argv.index("--device") + 1], "Vulkan1")
+        self.assertEqual(argv[argv.index("--gpu-layers"):argv.index("-lv")], ["--gpu-layers", "all"])
+        self.assertEqual(argv[-2:], ["-lv", "4"])
+        self.assertNotIn("--n-predict", argv)
 
     def test_builds_cpu_argv_without_automatic_fallback(self):
         completed = Mock(returncode=0, stdout="", stderr="")
@@ -112,6 +143,145 @@ class RunnerTests(unittest.TestCase):
         )
         self.assertIn("--simple-io", process.call_args.args[0])
         self.assertIn("none", process.call_args.args[0])
+        self.assertNotIn("--gpu-layers", process.call_args.args[0])
+        self.assertNotIn("-lv", process.call_args.args[0])
+        self.assertNotIn("--n-predict", process.call_args.args[0])
+
+    def test_vulkan_stderr_and_stdout_are_preserved_and_parsed(self):
+        selected = (
+            "llama_prepare_model_devices: using device Vulkan0 "
+            "(Intel Graphics) (0000:03:00.0)"
+        )
+        runner, _ = self.make_runner(Mock(
+            returncode=0,
+            stdout=b"answer\nload_tensors: offloaded 23/23 layers to GPU\n",
+            stderr=(selected + "\n").encode(),
+        ))
+        runner.capability = replace(
+            runner.capability, version=SUPPORTED_RUNTIME_VERSION_LLAMA_090
+        )
+        result = runner.run(self.artifact, self.target, self.request)
+        self.assertEqual(result.stdout, "answer\nload_tensors: offloaded 23/23 layers to GPU\n")
+        self.assertEqual(result.stderr, selected + "\n")
+        self.assertEqual(result.offload_evidence.offloaded_layers, 23)
+        self.assertEqual(result.offload_evidence.total_layers, 23)
+        self.assertEqual(result.offload_evidence.source_stream, "stdout")
+        self.assertEqual(result.offload_evidence.runtime_device.identifier, "Vulkan0")
+
+    def test_final_runtime_device_is_compared_to_selected_target(self):
+        selected_identity = PhysicalDeviceIdentity(
+            "0000:04:00.0", "0x8086", "0xe223",
+            DeviceIdentityStatus.VERIFIED, "linux-sysfs",
+        )
+        selected = RuntimeDevice(
+            "Vulkan1", "Vulkan", "Selected GPU", selected_identity
+        )
+        capability = replace(
+            self.capability,
+            version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            devices=(RuntimeDevice("Vulkan0", "Vulkan", "Other GPU"), selected),
+        )
+        target = ExecutionTarget(
+            "llama.cpp CLI", "Vulkan", requested_device_argument="Vulkan1",
+            runtime_device=selected,
+        )
+        request = ExecutionRequest(self.spec, "hello", target)
+        completed = Mock(
+            returncode=0,
+            stdout=b"",
+            stderr=("using device Vulkan0 (Other GPU) (0000:03:00.0)\n"
+                    "load_tensors: offloaded 23/23 layers to GPU\n").encode(),
+        )
+        runner = LlamaCppRunner(capability, Mock(return_value=completed))
+        with patch(
+            "castlearq.runner.verify_device_pci_identity",
+            side_effect=lambda device: verify_device_pci_identity(
+                device, pci_reader=lambda _: ("0x8086", "0xe223")
+            ),
+        ):
+            result = runner.run(self.artifact, target, request)
+        identity = result.offload_evidence.runtime_device.physical_identity
+        self.assertIs(identity.status, DeviceIdentityStatus.CONFLICT)
+        self.assertEqual(identity.source, "execution-target-comparison")
+
+    def test_missing_final_selection_does_not_reuse_target_identity(self):
+        selected = RuntimeDevice(
+            "Vulkan0", "Vulkan", "Selected GPU",
+            PhysicalDeviceIdentity("0000:03:00.0", "0x8086", "0xe223",
+                                   DeviceIdentityStatus.VERIFIED, "linux-sysfs"),
+        )
+        target = ExecutionTarget(
+            "llama.cpp CLI", "Vulkan", requested_device_argument="Vulkan0",
+            runtime_device=selected,
+        )
+        runner, _ = self.make_runner(Mock(
+            returncode=0, stdout=b"answer", stderr=b""
+        ))
+        runner.capability = replace(
+            runner.capability, version=SUPPORTED_RUNTIME_VERSION_LLAMA_090
+        )
+        result = runner.run(
+            self.artifact, target, ExecutionRequest(self.spec, "hello", target)
+        )
+        self.assertIsNone(result.offload_evidence.runtime_device)
+
+    def test_reported_name_without_bdf_remains_physically_unknown(self):
+        runner, _ = self.make_runner(Mock(
+            returncode=0, stdout=b"",
+            stderr=b"using device Vulkan0 (Intel Graphics)\n",
+        ))
+        runner.capability = replace(
+            runner.capability, version=SUPPORTED_RUNTIME_VERSION_LLAMA_090
+        )
+        result = runner.run(self.artifact, self.target, self.request)
+        device = result.offload_evidence.runtime_device
+        self.assertEqual(device.identifier, "Vulkan0")
+        self.assertIsNone(device.physical_identity)
+
+    def test_final_bdf_is_verified_and_matches_selected_target(self):
+        identity = PhysicalDeviceIdentity(
+            "0000:03:00.0", "0x8086", "0xe223",
+            DeviceIdentityStatus.VERIFIED, "linux-sysfs",
+        )
+        selected = RuntimeDevice("Vulkan1", "Vulkan", "Intel Graphics", identity)
+        capability = replace(
+            self.capability,
+            version=SUPPORTED_RUNTIME_VERSION_LLAMA_090,
+            devices=(RuntimeDevice("Vulkan0", "Vulkan", "Other GPU"), selected),
+        )
+        target = ExecutionTarget(
+            "llama.cpp CLI", "Vulkan", requested_device_argument="Vulkan1",
+            runtime_device=selected,
+        )
+        runner, _ = self.make_runner(Mock(
+            returncode=0, stdout=b"",
+            stderr=("using device Vulkan1 (Intel Graphics) (0000:03:00.0)\n"
+                    "load_tensors: offloaded 23/23 layers to GPU\n").encode(),
+        ))
+        runner.capability = capability
+
+        with patch(
+            "castlearq.runner.verify_device_pci_identity",
+            side_effect=lambda device: verify_device_pci_identity(
+                device, pci_reader=lambda _: ("0x8086", "0xe223")
+            ),
+        ):
+            result = runner.run(
+                self.artifact, target, ExecutionRequest(self.spec, "hello", target)
+            )
+        final = result.offload_evidence.runtime_device.physical_identity
+        self.assertTrue(final.verified)
+        self.assertIs(final.status, DeviceIdentityStatus.VERIFIED)
+        self.assertEqual(result.offload_evidence.runtime_device.identifier, "Vulkan1")
+
+    def test_explicit_max_tokens_is_forwarded_as_separate_argv(self):
+        runner, process = self.make_runner(Mock(returncode=0, stdout="out", stderr=""))
+        request = ExecutionRequest(self.spec, "hello", self.target, max_tokens=37)
+        runner.run(self.artifact, self.target, request)
+        argv = process.call_args.args[0]
+        index = argv.index("--n-predict")
+        self.assertEqual(argv[index:index + 2], ["--n-predict", "37"])
+        self.assertIs(process.call_args.kwargs["shell"], False)
 
     def test_backend_without_capability_is_rejected(self):
         runner, process = self.make_runner()

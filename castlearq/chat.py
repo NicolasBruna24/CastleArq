@@ -166,11 +166,24 @@ class LlamaCppChatSession(ChatSession):
         if not isinstance(target, ExecutionTarget):
             raise ChatLaunchError("chat session requires an ExecutionTarget")
 
-        device = capability.backend_argument(target.backend)
+        device = target.requested_device_argument or capability.backend_argument(
+            target.backend,
+            target.runtime_device.identifier if target.runtime_device is not None else None,
+        )
         if device is None:
             raise ChatLaunchError(
                 "backend %r is not supported by the runtime capability"
                 % target.backend
+            )
+        if (
+            device != capability.backend_argument(
+                target.backend,
+                target.runtime_device.identifier if target.runtime_device is not None else None,
+            )
+            or (target.runtime_device is not None and target.runtime_device.identifier != device)
+        ):
+            raise ChatLaunchError(
+                "selected device does not match the runtime capability"
             )
 
         self._capability = capability

@@ -64,6 +64,15 @@ class ExecutionContractTests(unittest.TestCase):
         self.assertIsNone(request.target)
         self.assertIsNone(request.timeout_seconds)
 
+    def test_max_tokens_defaults_to_runtime_behavior_and_validates_explicit_values(self):
+        self.assertIsNone(ExecutionRequest(artifact(), "hello").max_tokens)
+        self.assertEqual(
+            ExecutionRequest(artifact(), "hello", max_tokens=64).max_tokens, 64
+        )
+        for invalid in (0, -1, True, False, 1.5, "8"):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                ExecutionRequest(artifact(), "hello", max_tokens=invalid)
+
     def test_result_exposes_success_process_output_and_error(self):
         error = ExecutionErrorInfo(ExecutionErrorCode.PROCESS_FAILED, "process failed")
         result = ExecutionResult(

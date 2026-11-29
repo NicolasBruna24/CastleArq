@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from .admission import EvaluationAdmission
+from .admission import EvaluationAdmission, _AdmissionProvenance
 from .compatibility import (
     CompatibilityConfig,
     CompatibilityResult,
@@ -32,6 +32,7 @@ from .execution import (
 from .hardware import HardwareSnapshot, detect_hardware
 from .model_store import ModelStore
 from .models import ArtifactSpec, ModelSpec
+from .runtime_devices import PhysicalDeviceIdentity
 from .runtimes import (
     BackendStatus,
     RuntimeCapability,
@@ -77,11 +78,13 @@ class PreparationFailureError(Exception):
         message: str,
         compatibility_warnings: tuple[str, ...] = (),
         selection_warnings: tuple[str, ...] = (),
+        failure_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.compatibility_warnings = compatibility_warnings
         self.selection_warnings = selection_warnings
+        self.failure_code = failure_code
 
 
 def detect_runtime_statuses(
@@ -150,6 +153,30 @@ def require_evaluation_admission(
             "Execution denied: no evaluation admission was supplied; "
             "deny-by-default applies"
         )
+    # The per-instance seal must belong to this exact object and bind the
+    # values emitted by policy. Reusing a seal from another admission fails,
+    # even when its status/verdict happen to match.
+    provenance = getattr(admission, "_admission_provenance", None)
+    if (
+        type(provenance) is not _AdmissionProvenance
+        or not provenance.belongs_to(admission)
+    ):
+        raise AdmissionDeniedError(
+            "Execution denied: admission was not issued by the authorized "
+            "evaluation flow; deny-by-default applies"
+        )
+    current_status = getattr(admission, "status", None)
+    current_verdict = getattr(admission, "verdict", None)
+    if (
+        type(current_status) is not type(provenance.status)
+        or current_status != provenance.status
+        or type(current_verdict) is not type(provenance.verdict)
+        or current_verdict != provenance.verdict
+    ):
+        raise AdmissionDeniedError(
+            "Execution denied: admission fields do not match the issued "
+            "evaluation decision; deny-by-default applies"
+        )
     status = str(getattr(admission, "status", "")).strip().lower()
     if status != "evaluated":
         raise AdmissionDeniedError(
@@ -175,15 +202,46 @@ def prepare_execution(
     *,
     admission: EvaluationAdmission | None = None,
     requested_backend: str | None = None,
+    requested_device_id: str | None = None,
+    requested_physical_identity: PhysicalDeviceIdentity | None = None,
     dependencies: ExecutionPreparationDependencies | None = None,
 ) -> ExecutionPreparation:
     """Admit and prepare an artifact without launching a runtime process."""
+    require_evaluation_admission(admission)
+    return resolve_execution_target(
+        model,
+        artifact,
+        capability,
+        model_store,
+        requested_backend=requested_backend,
+        requested_device_id=requested_device_id,
+        requested_physical_identity=requested_physical_identity,
+        dependencies=dependencies,
+    )
+
+
+def resolve_execution_target(
+    model: ModelSpec,
+    artifact: ArtifactSpec,
+    capability: RuntimeCapability,
+    model_store: ModelStore,
+    *,
+    requested_backend: str | None = None,
+    requested_device_id: str | None = None,
+    requested_physical_identity: PhysicalDeviceIdentity | None = None,
+    dependencies: ExecutionPreparationDependencies | None = None,
+) -> ExecutionPreparation:
+    """Resolve and preflight one target without issuing or requiring admission.
+
+    This is safe before the strict evaluation: it detects/selects a target but
+    never launches a runtime process. Callers that execute must pass this same
+    preparation through evaluation and into the runner.
+    """
     deps = (
         dependencies
         if dependencies is not None
         else ExecutionPreparationDependencies()
     )
-    require_evaluation_admission(admission)
 
     if deps.compatibility_result_provider is None:
         hardware = deps.hardware_provider()
@@ -208,20 +266,29 @@ def prepare_execution(
 
     selector = deps.selector_factory()
     try:
-        if requested_backend is None:
+        if requested_backend is None and requested_device_id is None and requested_physical_identity is None:
             selection = selector.select(
                 compatibility, capability, executable_artifact
             )
         else:
+            selection_options = {}
+            if requested_backend is not None:
+                selection_options["requested_backend"] = requested_backend
+            if requested_device_id is not None:
+                selection_options["requested_device_id"] = requested_device_id
+            if requested_physical_identity is not None:
+                selection_options["requested_physical_identity"] = requested_physical_identity
             selection = selector.select(
                 compatibility,
                 capability,
                 executable_artifact,
-                requested_backend=requested_backend,
+                **selection_options,
             )
     except RuntimeSelectionError as error:
         raise PreparationFailureError(
-            error.message, compatibility_warnings=compatibility.warnings
+            error.message,
+            compatibility_warnings=compatibility.warnings,
+            failure_code=error.code.value,
         ) from error
 
     return ExecutionPreparation(

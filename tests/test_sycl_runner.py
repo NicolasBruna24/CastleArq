@@ -153,7 +153,7 @@ def test_sycl_timeout_has_offload_evidence_timeout():
     from castlearq.sycl_runner import SyclLlamaRunner
 
     from castlearq.execution import ExecutionErrorCode
-    from castlearq.offload_evidence import OffloadStatus
+    from castlearq.offload_evidence import OffloadPlacement, OffloadStatus
 
     provider = MagicMock()
     provider.load.return_value = {"PATH": "x", "LD_LIBRARY_PATH": "y", "ONEAPI_ROOT": "z"}
@@ -169,16 +169,18 @@ def test_sycl_timeout_has_offload_evidence_timeout():
         assert res.diagnostics.timed_out is True
         assert res.offload_evidence is not None
         assert res.offload_evidence.evidence_category == "timeout"
-        # When timed_out=True, the classifier short-circuits before checking backend
-        assert res.offload_evidence.backend is None
+        assert res.offload_evidence.backend == "SYCL"
+        assert res.offload_evidence.status is OffloadStatus.UNKNOWN
+        assert res.offload_evidence.placement is OffloadPlacement.UNKNOWN
         assert res.error.code == ExecutionErrorCode.TIMEOUT
 
 
 def test_sycl_not_executed_has_offload_evidence():
     """Test that not executed SYCL runs have offload_evidence."""
-    from castlearq.offload_evidence import assess_gpu_offload, OffloadStatus
+    from castlearq.offload_evidence import (
+        assess_gpu_offload, OffloadPlacement, OffloadStatus,
+    )
 
-    # When not_executed=True, backend is None (fails-closed)
     evidence = assess_gpu_offload(
         None, None, None, not_executed=True,
         runtime_version="0.7.0-dev (build 11776, commit ead9f3205)",
@@ -187,9 +189,8 @@ def test_sycl_not_executed_has_offload_evidence():
 
     assert evidence.status == OffloadStatus.UNKNOWN
     assert evidence.evidence_category == "not_executed"
-    # When not_executed=True, backend is None (the classifier fails-closed
-    # before checking backend version compatibility)
-    assert evidence.backend is None
+    assert evidence.backend == "SYCL"
+    assert evidence.placement is OffloadPlacement.UNKNOWN
 
 
 if __name__ == "__main__":

@@ -37,6 +37,12 @@ from .execution import (
     validate_execution_request,
 )
 from .offload_evidence import GpuOffloadEvidence, assess_gpu_offload
+from .runtime_devices import (
+    DeviceIdentityStatus,
+    PhysicalDeviceIdentity,
+    RuntimeDevice,
+    verify_device_pci_identity,
+)
 from .runtime_metrics import parse_llama_human_output
 from .runtimes import RuntimeCapability
 
@@ -112,8 +118,16 @@ class LlamaCppRunner(ModelRunner):
         requested_backend = target.requested_backend
         requested_device_argument = target.requested_device_argument
         effective_backend = target.backend.upper()
-        device = self.capability.backend_argument(target.backend)
+        device = target.requested_device_argument or self.capability.backend_argument(
+            target.backend,
+            target.runtime_device.identifier if target.runtime_device is not None else None,
+        )
         assert device is not None
+        if target.runtime_device is not None and target.runtime_device.identifier != device:
+            return self._error_result(
+                ExecutionErrorCode.INVALID_REQUEST,
+                "Selected runtime device differs from the requested device argument",
+            )
         argv = [
             executable,
             "cli",
@@ -126,6 +140,10 @@ class LlamaCppRunner(ModelRunner):
             request.prompt,
             "--single-turn",
         ]
+        if request.max_tokens is not None:
+            argv.extend(("--n-predict", str(request.max_tokens)))
+        if effective_backend == "VULKAN":
+            argv.extend(("--gpu-layers", "all", "-lv", "4"))
         environment = {"PATH": os.defpath}
         started_at = datetime.now(timezone.utc)
         started_monotonic = time.monotonic()
@@ -250,6 +268,44 @@ class LlamaCppRunner(ModelRunner):
             runtime_version=self.capability.version,
                     backend=effective_backend,
         )
+        if offload_evidence.runtime_device is not None:
+            final_device = verify_device_pci_identity(offload_evidence.runtime_device)
+            selected_device = target.runtime_device
+            final_identity = final_device.physical_identity
+            selected_identity = (
+                selected_device.physical_identity if selected_device is not None else None
+            )
+            required_identity = target.required_physical_identity
+            conflicts = (
+                (selected_device is not None
+                 and final_device.identifier != selected_device.identifier)
+                or (final_identity is not None
+                    and final_identity.verified
+                    and selected_identity is not None
+                    and selected_identity.verified
+                    and not final_identity.matches(selected_identity))
+                or (final_identity is not None
+                    and final_identity.verified
+                    and required_identity is not None
+                    and not final_identity.matches(required_identity))
+            )
+            if conflicts:
+                final_device = RuntimeDevice(
+                    identifier=final_device.identifier,
+                    backend=final_device.backend,
+                    name=final_device.name,
+                    physical_identity=PhysicalDeviceIdentity(
+                        pci_bdf=final_identity.pci_bdf if final_identity else None,
+                        vendor_id=final_identity.vendor_id if final_identity else None,
+                        device_id=final_identity.device_id if final_identity else None,
+                        status=DeviceIdentityStatus.CONFLICT,
+                        source="execution-target-comparison",
+                    ),
+                )
+            offload_evidence = replace(
+                offload_evidence,
+                runtime_device=final_device,
+            )
         diagnostics = self._diagnostics(
             started_at,
             started_monotonic,
@@ -311,11 +367,26 @@ class LlamaCppRunner(ModelRunner):
                 ExecutionErrorCode.INVALID_REQUEST,
                 "Execution target runtime does not match the capability",
             )
-        device = self.capability.backend_argument(target.backend)
+        device = target.requested_device_argument or self.capability.backend_argument(
+            target.backend,
+            target.runtime_device.identifier if target.runtime_device is not None else None,
+        )
         if target.backend not in self.capability.supported_backends or device is None:
             return self._error_result(
                 ExecutionErrorCode.INVALID_REQUEST,
                 "Execution target backend is not supported",
+            )
+        expected_device = self.capability.backend_argument(
+            target.backend,
+            target.runtime_device.identifier if target.runtime_device is not None else None,
+        )
+        if (
+            device != expected_device
+            or (target.runtime_device is not None and target.runtime_device.identifier != device)
+        ):
+            return self._error_result(
+                ExecutionErrorCode.INVALID_REQUEST,
+                "Execution target device does not match the runtime capability",
             )
         if not os.path.isabs(executable_artifact.path):
             return self._error_result(

@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 from castlearq.runtimes import (
+    DeviceEnumerationStatus,
     PromptInputMode,
     RuntimeCapability,
     RuntimeProbeResult,
@@ -61,6 +62,106 @@ class RuntimeCapabilityTests(unittest.TestCase):
             (PromptInputMode.ARGUMENT, PromptInputMode.FILE),
         )
         self.assertTrue(capability.supports_one_shot)
+        self.assertEqual(len(capability.devices), 1)
+        self.assertEqual(capability.devices[0].identifier, "Vulkan0")
+        self.assertEqual(capability.devices[0].name, "Intel GPU")
+        self.assertIs(
+            capability.device_enumeration_status,
+            DeviceEnumerationStatus.AVAILABLE,
+        )
+
+    def test_cpu_runtime_with_no_devices_does_not_claim_vulkan(self):
+        def probe(command):
+            if command[-1] == "--version":
+                return RuntimeProbeResult(0, VERSION, "")
+            if command[-1] == "--help":
+                return RuntimeProbeResult(0, HELP, "")
+            return RuntimeProbeResult(0, "Available devices: (none)", "")
+
+        capability = detect_llama_capability(
+            which=lambda _: "/opt/llama", run=probe
+        )
+        self.assertEqual(capability.supported_backends, ("CPU",))
+        self.assertEqual(capability.devices, ())
+        self.assertIs(
+            capability.device_enumeration_status,
+            DeviceEnumerationStatus.NO_DEVICES,
+        )
+
+    def test_unknown_or_unparseable_device_output_does_not_claim_vulkan(self):
+        def probe(command):
+            if command[-1] == "--version":
+                return RuntimeProbeResult(0, VERSION, "")
+            if command[-1] == "--help":
+                return RuntimeProbeResult(0, HELP, "")
+            return RuntimeProbeResult(0, "Vulkan backend available, device unknown", "")
+
+        capability = detect_llama_capability(
+            which=lambda _: "/opt/llama", run=probe
+        )
+        self.assertEqual(capability.supported_backends, ("CPU",))
+        self.assertIs(capability.device_enumeration_status, DeviceEnumerationStatus.UNKNOWN)
+
+    def test_failed_device_probe_is_distinct_from_unparseable_success(self):
+        def probe(command):
+            if command[-1] == "--version":
+                return RuntimeProbeResult(0, VERSION, "")
+            if command[-1] == "--help":
+                return RuntimeProbeResult(0, HELP, "")
+            return RuntimeProbeResult(1, "", "device query failed")
+
+        capability = detect_llama_capability(
+            which=lambda _: "/opt/llama", run=probe
+        )
+        self.assertEqual(capability.supported_backends, ("CPU",))
+        self.assertIs(
+            capability.device_enumeration_status, DeviceEnumerationStatus.FAILED
+        )
+
+    def test_multiple_vulkan_devices_are_preserved_in_reported_order(self):
+        from castlearq.runtime_devices import parse_llama_devices
+
+        devices = parse_llama_devices(
+            "Available devices:\n"
+            "  Vulkan0: Intel Graphics (32656 MiB, 26055 MiB free)\n"
+            "  Vulkan1: llvmpipe (2048 MiB, 1024 MiB free)"
+        )
+        self.assertEqual([device.identifier for device in devices], ["Vulkan0", "Vulkan1"])
+        self.assertEqual([device.memory_total_mib for device in devices], [32656, 2048])
+        self.assertIsNone(devices[0].physical_identity)
+        self.assertIsNone(devices[1].physical_identity)
+
+    def test_reported_pci_address_is_sysfs_verified_during_detection(self):
+        from castlearq.runtime_devices import (
+            DeviceIdentityStatus,
+            verify_device_pci_identity,
+        )
+        from castlearq.runtimes import _detect_llama_capability
+
+        def probe(command):
+            if command[-1] == "--version":
+                return RuntimeProbeResult(0, VERSION, "")
+            if command[-1] == "--help":
+                return RuntimeProbeResult(0, HELP, "")
+            return RuntimeProbeResult(
+                0,
+                "Available devices:\n  Vulkan0: Intel Graphics "
+                "[8086:e223] (0000:03:00.0) (32656 MiB, 26055 MiB free)",
+                "",
+            )
+
+        with mock.patch(
+            "castlearq.runtimes.verify_device_pci_identity",
+            side_effect=lambda item: verify_device_pci_identity(
+                item, pci_reader=lambda _: ("0x8086", "0xe223")
+            ),
+        ):
+            capability = _detect_llama_capability(
+                which=lambda _: "/opt/llama", run=probe
+            )
+        identity = capability.devices[0].physical_identity
+        self.assertIs(identity.status, DeviceIdentityStatus.VERIFIED)
+        self.assertEqual(identity.device_id, "0xe223")
 
     def test_missing_llama_is_unavailable(self):
         capability = detect_llama_capability(which=lambda _: None, run=successful_probe)
@@ -241,6 +342,88 @@ class RuntimeCapabilityTests(unittest.TestCase):
                 ("/opt/llama", "cli", "--list-devices"),
             ],
         )
+
+    def test_positional_constructor_preserves_field_meaning(self):
+        """Existing positional constructors keep their meaning after adding ``availability``."""
+        from castlearq.runtimes import RuntimeAvailability
+
+        # Positional call without ``availability`` (default None).
+        cap = RuntimeCapability(
+            "llama.cpp CLI",
+            None,               # executable_path
+            None,               # version
+            ("GGUF",),          # supported_formats
+            ("CPU",),           # supported_backends
+            (),                 # prompt_input_modes
+            True,               # supports_one_shot
+            False,              # available
+        )
+        self.assertFalse(cap.available)
+        self.assertIsNone(cap.availability)
+        self.assertIsNone(cap.reason)
+
+        # Positional call including ``reason`` but not ``availability``.
+        cap2 = RuntimeCapability(
+            "llama.cpp CLI",
+            "/opt/llama",
+            "0.1.0",
+            ("GGUF",),
+            ("CPU",),
+            (),
+            True,
+            False,
+            "llama executable was not found",
+        )
+        self.assertFalse(cap2.available)
+        self.assertEqual(cap2.reason, "llama executable was not found")
+        self.assertIsNone(cap2.availability)
+
+        # Keyword call with ``availability``.
+        cap3 = RuntimeCapability(
+            "llama.cpp CLI",
+            None,
+            None,
+            ("GGUF",),
+            ("CPU",),
+            (),
+            True,
+            False,
+            availability=RuntimeAvailability.NOT_FOUND,
+            reason="llama executable was not found",
+        )
+        self.assertFalse(cap3.available)
+        self.assertIs(cap3.availability, RuntimeAvailability.NOT_FOUND)
+        self.assertEqual(cap3.reason, "llama executable was not found")
+
+    def test_detect_llama_capability_propagates_not_found_availability(self):
+        """``detect_llama_capability`` propagates RuntimeAvailability.NOT_FOUND."""
+        from castlearq.runtimes import RuntimeAvailability
+
+        capability = detect_llama_capability(
+            which=lambda _: None, run=successful_probe
+        )
+        self.assertFalse(capability.available)
+        self.assertIs(capability.availability, RuntimeAvailability.NOT_FOUND)
+        self.assertEqual(capability.reason, "llama executable was not found")
+
+    def test_detect_llama_capability_propagates_found_unusable_availability(self):
+        """``detect_llama_capability`` propagates RuntimeAvailability.FOUND_UNUSABLE."""
+        from castlearq.runtimes import RuntimeAvailability
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llama"
+            path.write_text("not executable", encoding="utf-8")
+            path.chmod(0o644)
+
+            capability = detect_llama_capability(
+                which=lambda name: str(path) if name == "llama" else None,
+                run=successful_probe,
+            )
+        self.assertFalse(capability.available)
+        self.assertIs(capability.availability, RuntimeAvailability.FOUND_UNUSABLE)
+        self.assertEqual(capability.reason, "llama is not executable")
 
 
 if __name__ == "__main__":

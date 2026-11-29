@@ -32,9 +32,10 @@ resolves conflicts and never produces legacy recommendations. Production
 wiring and decision policy belong to a future block (B9.10).
 
 Purity: this module imports neither ``castlearq.runtimes`` in runtime (the
-capability arrives as an already-built value object; ``TYPE_CHECKING`` for
-the hint, same pattern as B9.8) nor any I/O, process, network or environment
-facility. Same inputs always yield an equal output; inputs are never mutated.
+runtime identity arrives as an already-built value object; ``TYPE_CHECKING``
+for the hint, same pattern as B9.8) nor any I/O, process, network or
+environment facility. Same inputs always yield an equal output; inputs are
+never mutated.
 """
 
 from __future__ import annotations
@@ -43,19 +44,30 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from .compatibility_evaluator import (
+    ARCHITECTURE_CHECK_NAME,
+    BACKEND_CHECK_NAME,
+    CAPABILITY_CHECK_PREFIX,
+    FORMAT_CHECK_NAME,
+    IDENTITY_CHECK_NAME,
+    RUNTIME_ARTIFACT_CHECK_NAME,
+    STRICT_BASE_CHECK_NAMES,
+    CheckStatus,
+    CompatibilityCheck,
     CompatibilityResult,
     EvaluationContext,
     evaluate,
 )
-from .compatibility_knowledge import KnowledgeRegistry, KnowledgeScope
+from .compatibility_domain import CompatibilityStatus
+from .compatibility_knowledge import KnowledgeConflict, KnowledgeRegistry, KnowledgeScope
 from .evaluation_adapter import build_evaluation_context, to_artifact, to_model
 from .knowledge_bridge import KnowledgeProjection
 from .model_domain import Model, ModelArtifact
 from .models import ArtifactSpec, ModelSpec
 from .runtime_artifact_evidence import RuntimeArtifactEvidence
+from .runtime_backend_evidence import RuntimeBackendEvidence, BackendEvidenceState
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
-    from .runtimes import RuntimeCapability
+    from .runtime_identity import RuntimeIdentity
 
 #: Ratified decision D-1: closed declarative canonical format table.
 #: Exact identity mapping only; it must never become a generic normalizer.
@@ -84,6 +96,77 @@ class StrictEvaluation:
     result: CompatibilityResult
 
 
+def has_complete_strict_checks(evaluation: object) -> bool:
+    """Return whether ``evaluation`` matches the strict evaluator contract.
+
+    B9.3 emits five fixed checks plus one check for each explicitly required
+    capability. Admission must not treat a missing check as a pass, so this
+    validates concrete domain types, exact check membership, uniqueness, and
+    aggregate status consistency before policy can authorize execution.
+    """
+    if type(evaluation) is not StrictEvaluation:
+        return False
+    if (
+        type(evaluation.model) is not Model
+        or type(evaluation.artifact) is not ModelArtifact
+        or type(evaluation.context) is not EvaluationContext
+        or type(evaluation.projection) is not KnowledgeProjection
+        or type(evaluation.result) is not CompatibilityResult
+    ):
+        return False
+
+    context = evaluation.context
+    projection = evaluation.projection
+    result = evaluation.result
+    if (
+        type(context.required_capabilities) is not tuple
+        or type(projection.conflicts) is not tuple
+        or any(type(conflict) is not KnowledgeConflict for conflict in projection.conflicts)
+        # Runtime-artifact observation is ephemeral evidence layered onto the
+        # context after the declarative knowledge projection. All other runtime
+        # fields must still match the projection exactly.
+        or replace(
+            context.runtime,
+            supports_artifact=projection.runtime_knowledge.supports_artifact,
+        )
+        != projection.runtime_knowledge
+        or type(result.checks) is not tuple
+        or any(type(check) is not CompatibilityCheck for check in result.checks)
+    ):
+        return False
+    backend_evidence = context.runtime_backend_evidence
+    if backend_evidence is not None and type(backend_evidence) is not RuntimeBackendEvidence:
+        return False
+
+    expected_names = (*STRICT_BASE_CHECK_NAMES, *(
+        f"{CAPABILITY_CHECK_PREFIX}{capability}"
+        for capability in context.required_capabilities
+    ))
+    if len(set(expected_names)) != len(expected_names):
+        return False
+
+    names = tuple(check.name for check in result.checks)
+    if len(names) != len(set(names)) or set(names) != set(expected_names):
+        return False
+
+    failed = any(check.status is CheckStatus.FAILED for check in result.checks)
+    insufficient = any(
+        check.status is CheckStatus.UNKNOWN
+        and check.name != RUNTIME_ARTIFACT_CHECK_NAME
+        for check in result.checks
+    )
+    if failed:
+        return result.status is CompatibilityStatus.INCOMPATIBLE
+    if result.status is CompatibilityStatus.INCOMPATIBLE:
+        return False
+    if insufficient:
+        return result.status is CompatibilityStatus.INSUFFICIENT_EVIDENCE
+    return result.status in {
+        CompatibilityStatus.COMPATIBLE,
+        CompatibilityStatus.COMPATIBLE_WITH_CONDITIONS,
+    }
+
+
 def canonical_format(format_value: str | None) -> str | None:
     """Exact D-1 lookup; unlisted values pass through unchanged."""
     if format_value is None:
@@ -95,12 +178,13 @@ def evaluate_strict(
     registry: KnowledgeRegistry,
     spec: ModelSpec,
     artifact: ArtifactSpec,
-    capability: RuntimeCapability,
+    capability: RuntimeIdentity,
     backend: str | None = None,
     required_capabilities: tuple[str, ...] = (),
     scope: KnowledgeScope | None = None,
     physical_evidence: object | None = None,
     runtime_artifact_evidence: RuntimeArtifactEvidence | None = None,
+    runtime_backend_evidence: RuntimeBackendEvidence | None = None,
 ) -> StrictEvaluation:
     """Run the strict B9.8 → B9.7 → B9.3 chain deterministically.
 
@@ -139,6 +223,16 @@ def evaluate_strict(
         required_capabilities=required_capabilities,
         scope=scope,
     )
+    if runtime_backend_evidence is not None:
+        if type(runtime_backend_evidence) is not RuntimeBackendEvidence:
+            raise ValueError("runtime_backend_evidence has an invalid type")
+        if not runtime_backend_evidence.is_valid_for(
+            capability, projection.runtime.canonical_id, context.backend
+        ):
+            runtime_backend_evidence = replace(
+                runtime_backend_evidence, state=BackendEvidenceState.INVALID
+            )
+        context = replace(context, runtime_backend_evidence=runtime_backend_evidence)
     if runtime_artifact_evidence is not None:
         context = replace(
             context,

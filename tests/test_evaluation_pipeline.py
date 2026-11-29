@@ -25,8 +25,9 @@ from castlearq.runtimes import PromptInputMode, RuntimeCapability
 
 ALLOWED_IMPORTS = {"__future__", "dataclasses", "typing",
                    "compatibility_evaluator", "compatibility_knowledge",
-                   "evaluation_adapter", "knowledge_bridge", "model_domain",
-                   "models", "runtime_artifact_evidence"}
+                   "compatibility_domain", "evaluation_adapter", "knowledge_bridge", "model_domain",
+                   "models", "runtime_artifact_evidence", "runtime_backend_evidence",
+                   }
 FORBIDDEN_IMPORTS = {"runtimes", "subprocess", "socket", "urllib", "os",
                      "pathlib", "shutil", "sys"}
 FORBIDDEN_CALLS = {"eval", "exec", "open", "__import__", "compile", "input",
@@ -47,6 +48,17 @@ def capability(name, *compatibility_names):
         available=True,
         compatibility_names=tuple(compatibility_names),
     )
+
+
+def identity(name, *compatibility_names):
+    """Identidad mínima sin atributos de capacidad ejecutable."""
+
+    class _Identity:
+        def __init__(self) -> None:
+            self.name = name
+            self.compatibility_names = tuple(compatibility_names)
+
+    return _Identity()
 
 
 def spec(**overrides):
@@ -83,20 +95,20 @@ class PurityTests(unittest.TestCase):
         for node in ast.walk(tree):
             self.assertNotIsInstance(node, ast.Import)
             if isinstance(node, ast.ImportFrom):
-                self.assertNotIn(node.module, FORBIDDEN_IMPORTS - {"runtimes"})
+                self.assertNotIn(node.module, FORBIDDEN_IMPORTS - {"runtime_identity"})
                 imported.add(node.module)
-        runtime_imports = [
+        runtime_identity_imports = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.module == "runtimes"]
-        self.assertEqual(len(runtime_imports), 1)
+            if isinstance(node, ast.ImportFrom) and node.module == "runtime_identity"]
+        self.assertEqual(len(runtime_identity_imports), 1)
         guarded = [node for node in tree.body
                    if isinstance(node, ast.If)
                    and isinstance(node.test, ast.Name)
                    and node.test.id == "TYPE_CHECKING"]
         self.assertEqual(len(guarded), 1)
         self.assertTrue(any(node in guarded[0].body
-                            for node in runtime_imports))
-        self.assertEqual(imported, ALLOWED_IMPORTS | {"runtimes"})
+                            for node in runtime_identity_imports))
+        self.assertEqual(imported, ALLOWED_IMPORTS | {"runtime_identity"})
 
     def test_module_performs_no_io_or_environment_access(self):
         tree = ast.parse(
@@ -211,6 +223,36 @@ class PipelineTests(unittest.TestCase):
             scope=KnowledgeScope(platform="windows"))
         self.assertIn("vulkan",
                       evaluation.context.runtime.supported_backends)
+
+    def test_evaluate_strict_accepts_independent_identity(self):
+        """evaluate_strict acepta una identidad sin atributos de capacidad."""
+        evaluation = ep.evaluate_strict(
+            ik.INITIAL_KNOWLEDGE_REGISTRY, spec(), artifact(),
+            identity("llama.cpp", "llama.cpp"))
+        self.assertIsInstance(evaluation, ep.StrictEvaluation)
+        self.assertEqual(
+            evaluation.context.runtime.name, "llama.cpp")
+
+    def test_evaluate_strict_accepts_runtime_capability_as_identity(self):
+        """RuntimeCapability sigue funcionando como identidad en evaluate_strict."""
+        evaluation = ep.evaluate_strict(
+            ik.INITIAL_KNOWLEDGE_REGISTRY, spec(), artifact(),
+            capability("llama.cpp CLI", "llama.cpp"))
+        self.assertIsInstance(evaluation, ep.StrictEvaluation)
+
+    def test_evaluate_strict_rejects_ambiguous_identity(self):
+        """Una identidad ambigua sigue rechazándose con ValueError."""
+        with self.assertRaises(ValueError):
+            ep.evaluate_strict(
+                ik.INITIAL_KNOWLEDGE_REGISTRY, spec(), artifact(),
+                identity("no-such-runtime"))
+
+    def test_evaluate_strict_rejects_nonexistent_identity(self):
+        """Una identidad inexistente sigue rechazándose con ValueError."""
+        with self.assertRaises(ValueError):
+            ep.evaluate_strict(
+                ik.INITIAL_KNOWLEDGE_REGISTRY, spec(), artifact(),
+                identity("no-such-runtime"))
 
 
 class NoInferenceTests(unittest.TestCase):

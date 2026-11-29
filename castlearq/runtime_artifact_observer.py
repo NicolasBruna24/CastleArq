@@ -35,6 +35,8 @@ from .runtime_artifact_evidence import (
     ArtifactObservation,
     RuntimeArtifactEvidence,
 )
+from .offload_evidence import assess_gpu_offload
+from .runtime_devices import PciReader, RuntimeDevice, parse_runtime_selected_device, verify_device_pci_identity
 
 __all__ = [
     "DEFAULT_OBSERVATION_PROMPT",
@@ -84,8 +86,14 @@ class RuntimeObservationError(RuntimeError):
 class RuntimeArtifactObserver:
     """Produce :class:`RuntimeArtifactEvidence` by observing one runtime load."""
 
-    def __init__(self, run_process: RunProcess | None = None) -> None:
+    def __init__(
+        self,
+        run_process: RunProcess | None = None,
+        *,
+        pci_identity_reader: PciReader | None = None,
+    ) -> None:
         self._run_process = run_process or subprocess.run
+        self._pci_identity_reader = pci_identity_reader
 
     def observe(
         self,
@@ -98,6 +106,7 @@ class RuntimeArtifactObserver:
         artifact_format: str,
         artifact_architecture: str | None,
         device: str | None,
+        expected_device: RuntimeDevice | None = None,
         prompt: str = DEFAULT_OBSERVATION_PROMPT,
         timeout_seconds: float = DEFAULT_OBSERVATION_TIMEOUT_SECONDS,
     ) -> RuntimeArtifactEvidence:
@@ -171,9 +180,39 @@ class RuntimeArtifactObserver:
                 f"runtime artifact observation could not be launched: {error}"
             ) from error
 
-        observation = _classify(
-            completed.returncode, _text(completed.stdout), _text(completed.stderr)
+        stdout = _text(completed.stdout)
+        stderr = _text(completed.stderr)
+        observation = _classify(completed.returncode, stdout, stderr)
+        reported_device = parse_runtime_selected_device(f"{stdout}\n{stderr}")
+        if reported_device is not None:
+            if self._pci_identity_reader is None:
+                reported_device = verify_device_pci_identity(reported_device)
+            else:
+                reported_device = verify_device_pci_identity(
+                    reported_device, pci_reader=self._pci_identity_reader
+                )
+        requested_is_vulkan = bool(device and device.lower().startswith("vulkan"))
+        if not requested_is_vulkan:
+            backend_initialized = None
+        elif reported_device is None:
+            backend_initialized = None
+        else:
+            backend_initialized = reported_device.identifier == device
+        if expected_device is not None and reported_device is not None:
+            backend_initialized = (
+                backend_initialized is True
+                and reported_device.identifier == expected_device.identifier
+            )
+        offload = assess_gpu_offload(
+            stdout,
+            stderr,
+            completed.returncode,
+            runtime_version=runtime_version,
+            backend="VULKAN" if requested_is_vulkan else "CPU",
         )
+        if reported_device is not None:
+            from dataclasses import replace
+            offload = replace(offload, runtime_device=reported_device)
         return RuntimeArtifactEvidence(
             runtime_identity=base_identity,
             runtime_version=base_version,
@@ -183,6 +222,10 @@ class RuntimeArtifactObserver:
             backend=base_backend,
             observation=observation,
             provenance=provenance,
+            requested_device=expected_device,
+            backend_initialized=backend_initialized,
+            selected_device=reported_device,
+            offload_evidence=offload,
         )
 
     @staticmethod

@@ -19,7 +19,8 @@ point only: verbatim IntegrationResult acceptance (Q-8 delivery), explicit
 registry injection, caller-supplied evaluation-time values, reuse of the
 existing B9.9/B9.8/B9.3 contracts, no invented RuntimeCapability
 reconciliation, no state and no interface. Domain behaviour remains owned
-by the pre-existing evaluation tests; no existing test is modified.
+by the pre-existing evaluation tests; dynamic backend evidence is passed as
+an explicit optional input.
 """
 
 from __future__ import annotations
@@ -45,10 +46,11 @@ from castlearq.runtimes import PromptInputMode, RuntimeCapability
 MODULE_PATH = Path("castlearq/evaluation_composition.py")
 PARAMETER_ORDER = ["result", "registry", "spec", "artifact", "capability",
                    "backend", "required_capabilities", "scope",
-                   "physical_evidence", "runtime_artifact_evidence"]
+                   "physical_evidence", "runtime_artifact_evidence",
+                   "runtime_backend_evidence"]
 ALLOWED_IMPORTS = {"__future__", "typing", "compatibility_knowledge",
                    "evaluation_pipeline", "models", "observation_knowledge",
-                   "runtime_artifact_evidence"}
+                   "runtime_artifact_evidence", "runtime_backend_evidence"}
 FORBIDDEN_CALLS = {"eval", "exec", "open", "__import__", "compile", "input",
                    "system", "popen", "run", "Popen", "socket", "urlopen",
                    "getenv", "environ", "listdir", "read_text", "read_bytes",
@@ -69,6 +71,17 @@ def capability(name, *compatibility_names):
         available=True,
         compatibility_names=tuple(compatibility_names),
     )
+
+
+def identity(name, *compatibility_names):
+    """Identidad mínima sin atributos de capacidad ejecutable."""
+
+    class _Identity:
+        def __init__(self) -> None:
+            self.name = name
+            self.compatibility_names = tuple(compatibility_names)
+
+    return _Identity()
 
 
 def llama_capability():
@@ -323,19 +336,19 @@ class BoundaryAndPurityTests(unittest.TestCase):
             self.assertNotIsInstance(node, ast.Import)
             if isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
-        runtime_imports = [
+        runtime_identity_imports = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.module == "runtimes"]
-        self.assertEqual(len(runtime_imports), 1)
+            if isinstance(node, ast.ImportFrom) and node.module == "runtime_identity"]
+        self.assertEqual(len(runtime_identity_imports), 1)
         guarded = [node for node in tree.body
                    if isinstance(node, ast.If)
                    and isinstance(node.test, ast.Name)
                    and node.test.id == "TYPE_CHECKING"]
         self.assertEqual(len(guarded), 1)
         self.assertTrue(any(node in guarded[0].body
-                            for node in runtime_imports))
+                            for node in runtime_identity_imports))
         # evaluation_adapter is now imported for reconcile (resolve_runtime)
-        self.assertEqual(imported, ALLOWED_IMPORTS | {"runtimes", "evaluation_adapter"})
+        self.assertEqual(imported, ALLOWED_IMPORTS | {"runtime_identity", "evaluation_adapter"})
 
     def test_module_performs_no_io_or_environment_access(self):
         tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
@@ -353,7 +366,7 @@ class BoundaryAndPurityTests(unittest.TestCase):
             list(inspect.signature(ep.evaluate_strict).parameters),
             ["registry", "spec", "artifact", "capability", "backend",
              "required_capabilities", "scope", "physical_evidence",
-             "runtime_artifact_evidence"])
+             "runtime_artifact_evidence", "runtime_backend_evidence"])
         self.assertEqual(
             list(StrictEvaluation.__dataclass_fields__),
             ["model", "artifact", "context", "projection", "result"])
@@ -608,6 +621,47 @@ class ReconciliationBehaviorTests(unittest.TestCase):
             artifact=artifact(),
             capability=ollama_capability)
         self.assertIsInstance(evaluation_ollama, StrictEvaluation)
+
+    def test_compose_evaluation_accepts_independent_identity(self):
+        """compose_evaluation acepta una identidad sin atributos de capacidad."""
+        evaluation = ec.compose_evaluation(
+            result=IntegrationResult(),
+            registry=ik.INITIAL_KNOWLEDGE_REGISTRY,
+            spec=spec(),
+            artifact=artifact(),
+            capability=identity("llama.cpp", "llama.cpp"))
+        self.assertIsInstance(evaluation, StrictEvaluation)
+
+    def test_compose_evaluation_accepts_runtime_capability_as_identity(self):
+        """RuntimeCapability sigue funcionando como identidad en compose_evaluation."""
+        evaluation = ec.compose_evaluation(
+            result=IntegrationResult(),
+            registry=ik.INITIAL_KNOWLEDGE_REGISTRY,
+            spec=spec(),
+            artifact=artifact(),
+            capability=capability("llama.cpp CLI", "llama.cpp"))
+        self.assertIsInstance(evaluation, StrictEvaluation)
+
+    def test_compose_evaluation_rejects_nonexistent_identity(self):
+        """Una identidad inexistente sigue bloqueando con ValueError."""
+        with self.assertRaises(ValueError):
+            ec.compose_evaluation(
+                result=IntegrationResult(),
+                registry=ik.INITIAL_KNOWLEDGE_REGISTRY,
+                spec=spec(),
+                artifact=artifact(),
+                capability=identity("no-such-runtime"))
+
+    def test_compose_evaluation_rejects_ambiguous_identity(self):
+        """Una identidad ambigua sigue bloqueando con ValueError."""
+        with self.assertRaises(ValueError):
+            ec.compose_evaluation(
+                result=IntegrationResult(),
+                registry=ik.INITIAL_KNOWLEDGE_REGISTRY,
+                spec=spec(),
+                artifact=artifact(),
+                capability=identity("llama.cpp / llama.app"))
+
 
 
 

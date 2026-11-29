@@ -418,6 +418,8 @@ def open_chat_session(
     dependencies: ChatDependencies | None = None,
     admission: EvaluationAdmission | None = None,
     device: str = "CPU",
+    prepared_evaluation: Any | None = None,
+    resolved_model_artifact: Any | None = None,
 ) -> ChatSessionOpened:
     """Resolve, prepare and launch one persistent interactive chat session.
 
@@ -437,24 +439,87 @@ def open_chat_session(
         raise ValueError("device must be 'CPU' or 'GPU'")
 
     deps = dependencies or ChatDependencies()
+    if prepared_evaluation is not None:
+        # The API's strict evaluation flow has already resolved and prepared
+        # this exact destination. Validate its sealed provenance and evidence
+        # before using the target; do not resolve or select a second time.
+        from .execute_model import (
+            ExecutePreparationError,
+            PreparedExecuteEvaluation,
+            _check_admission,
+            _validate_prepared_evaluation,
+        )
+
+        if type(prepared_evaluation) is not PreparedExecuteEvaluation:
+            raise RunPreparationFailedError(
+                "Prepared chat evaluation has an invalid type"
+            )
+        if admission is not None and admission is not prepared_evaluation.admission:
+            raise RunPreparationFailedError(
+                "Admission does not belong to the prepared chat evaluation"
+            )
+        try:
+            _check_admission(prepared_evaluation.admission)
+            _validate_prepared_evaluation(prepared_evaluation)
+        except ExecuteAdmissionDeniedError:
+            raise
+        except ExecutePreparationError as error:
+            raise RunPreparationFailedError(error.message) from error
+        destination = prepared_evaluation.destination
+        if (
+            destination.requested_model_id != model_id
+            or destination.quantization != quantization
+            or destination.filename != filename
+        ):
+            raise RunPreparationFailedError(
+                "Prepared chat evaluation does not match the requested model selectors"
+            )
+        if (destination.artifact.format or "").strip().lower() != "gguf":
+            raise RunPreparationFailedError(
+                "Prepared chat evaluation is not a GGUF artifact"
+            )
+        if device == "CPU" and destination.backend != "CPU":
+            raise RunPreparationFailedError(
+                "CPU backend was requested for GGUF chat, but the selected "
+                f"backend was {destination.backend!r}"
+            )
+        factory = deps.session_factory or start_chat_session
+        try:
+            session = factory(
+                destination.capability,
+                destination.preparation.executable_artifact,
+                destination.preparation.target,
+            )
+        except ChatSessionError as error:
+            raise ChatLaunchFailedError(str(error)) from error
+        return ChatSessionOpened(
+            session=session,
+            model_id=destination.model.model_id,
+            warnings=getattr(destination.preparation, "selection_warnings", ()),
+        )
+
     store = deps.model_store if deps.model_store is not None else ModelStore()
     models = deps.models if deps.models is not None else get_catalog()
     capability = (
         deps.capability if deps.capability is not None else detect_llama_capability()
     )
 
-    resolver = ModelArtifactResolver(store, models=models)
-    try:
-        resolved = resolver.resolve(
-            model_id, quantization=quantization, filename=filename
-        )
-    except ModelArtifactResolutionError as error:
-        message = str(error)
-        if message.startswith("Model not found in the local catalog:"):
-            raise ModelNotFoundError(message) from error
-        raise RunPreparationFailedError(message) from error
+    resolved = resolved_model_artifact
+    if resolved is None:
+        resolver = ModelArtifactResolver(store, models=models)
+        try:
+            resolved = resolver.resolve(
+                model_id, quantization=quantization, filename=filename
+            )
+        except ModelArtifactResolutionError as error:
+            message = str(error)
+            if message.startswith("Model not found in the local catalog:"):
+                raise ModelNotFoundError(message) from error
+            raise RunPreparationFailedError(message) from error
 
-    if getattr(resolved.artifact, "backend", None) == "openvino":
+    artifact_format = (getattr(resolved.artifact, "format", None) or "").strip().lower()
+    artifact_backend = getattr(resolved.artifact, "backend", None)
+    if artifact_backend == "openvino" or artifact_format in {"openvino", "openvino ir"}:
         try:
             from .execution import ArtifactExecutionPreflight
             executable_artifact = ArtifactExecutionPreflight(store).validate(resolved.artifact)
@@ -466,6 +531,7 @@ def open_chat_session(
             preparation = prepare(
                 resolved.model, resolved.artifact, capability, store,
                 admission=admission,
+                requested_backend=("CPU" if device == "CPU" else None),
             )
         except (PreparationError, ExecuteAdmissionDeniedError) as error:
             message = getattr(error, "message", None) or str(error)
@@ -475,10 +541,15 @@ def open_chat_session(
         executable_artifact = preparation.executable_artifact
 
     backend = executable_artifact.artifact.backend
-    if backend == "gguf":
+    if backend == "gguf" or artifact_format == "gguf":
         if preparation is None:
             raise RunPreparationFailedError(
                 "GGUF chat preparation did not produce an execution target"
+            )
+        if device == "CPU" and preparation.target.backend != "CPU":
+            raise RunPreparationFailedError(
+                "CPU backend was requested for GGUF chat, but the selected "
+                f"backend was {preparation.target.backend!r}"
             )
         factory = deps.session_factory or start_chat_session
         try:

@@ -32,6 +32,8 @@ from __future__ import annotations
 import io
 import sys
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
@@ -49,6 +51,7 @@ from castlearq.evaluate_compatibility import (
     EvaluateCompatibilityDependencies,
     EvaluateModelCompatibilityResult,
 )
+from castlearq.evaluation_policy import EvaluationOrigin
 from castlearq.execution import (
     ExecutionErrorCode,
     ExecutionErrorInfo,
@@ -68,13 +71,16 @@ def _check(name, status, expected=None, observed=None, evidence=()):
     )
 
 
-def _result(status, checks, *, conditions=(), warnings=(), model_id="m1"):
+def _result(
+    status, checks, *, conditions=(), warnings=(), model_id="m1",
+    origin=EvaluationOrigin.CATALOG,
+):
     strict = mock.Mock()
     strict.status = status
     strict.checks = tuple(checks)
     strict.conditions = tuple(conditions)
     strict.warnings = tuple(warnings)
-    evaluation = mock.Mock(result=strict)
+    evaluation = mock.Mock(result=strict, projection=mock.Mock(conflicts=()))
     return EvaluateModelCompatibilityResult(
         model_id=model_id,
         artifact=ArtifactSpec(
@@ -91,6 +97,43 @@ def _result(status, checks, *, conditions=(), warnings=(), model_id="m1"):
         integration=None,
         status="evaluated",
         blocking_outcome=None,
+        origin=origin,
+    )
+
+
+def _policy_result(status, checks=(), *, conditions=(), model_id="m1", origin=EvaluationOrigin.CATALOG):
+    """Complete factual result for tests exercising the effective policy."""
+    from tests.evaluation_fixtures import strict_evaluation
+
+    overrides = {
+        check.name: check.status
+        for check in checks
+        if check.name in {
+            "artifact-model identity",
+            "artifact format support",
+            "model architecture support",
+            "runtime artifact support",
+            "runtime backend support",
+        }
+    }
+    strict = strict_evaluation(
+        check_overrides=overrides,
+        conditions=conditions,
+        status_override=status,
+    )
+    return EvaluateModelCompatibilityResult(
+        model_id=model_id,
+        artifact=ArtifactSpec(
+            model_id=model_id, source="huggingface", repository="org/repo",
+            filename="model.gguf", format="GGUF", quantization="Q4_K_M",
+        ),
+        runtime="llama.cpp CLI",
+        capability=None,
+        evaluation=strict,
+        integration=None,
+        status="evaluated",
+        blocking_outcome=None,
+        origin=origin,
     )
 
 
@@ -221,7 +264,7 @@ class ExplanationTests(unittest.TestCase):
         self.assertNotIn("Reason:", format_evaluation_report(result))
 
     def test_report_is_deterministic(self):
-        result = _result(
+        result = _policy_result(
             CompatibilityStatus.COMPATIBLE, [_check("c", CheckStatus.PASSED)]
         )
         self.assertEqual(
@@ -293,7 +336,7 @@ class ReadOnlyCompatibilityCommandTests(unittest.TestCase):
     def test_it_reuses_the_same_use_case_and_runs_no_runtime(self):
         from castlearq.main import compatibility_command
 
-        result = _result(
+        result = _policy_result(
             CompatibilityStatus.COMPATIBLE, [_check("c", CheckStatus.PASSED)]
         )
         out, err = io.StringIO(), io.StringIO()
@@ -325,7 +368,7 @@ class ReadOnlyCompatibilityCommandTests(unittest.TestCase):
     def test_explicit_backend_is_forwarded_to_the_use_case(self):
         from castlearq.main import compatibility_command
 
-        result = _result(
+        result = _policy_result(
             CompatibilityStatus.COMPATIBLE, [_check("c", CheckStatus.PASSED)]
         )
         out, err = io.StringIO(), io.StringIO()
@@ -347,7 +390,7 @@ class ReadOnlyCompatibilityCommandTests(unittest.TestCase):
     def test_it_does_not_download(self):
         from castlearq.main import compatibility_command
 
-        result = _result(
+        result = _policy_result(
             CompatibilityStatus.COMPATIBLE, [_check("c", CheckStatus.PASSED)]
         )
         with patch(
@@ -377,14 +420,7 @@ class ReadOnlyCompatibilityCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("model architecture support: FAILED", out.getvalue())
 
-    def test_insufficient_evidence_follows_the_existing_admission_policy(self):
-        """The command reports; it never re-decides policy.
-
-        ``to_admission`` maps INSUFFICIENT_EVIDENCE whose only UNKNOWN checks
-        are the non-blocking runtime-artifact/backend pair to ``compatible``.
-        The command therefore exits 0 here, exactly as ``execute`` would, and
-        still shows the UNKNOWN checks truthfully.
-        """
+    def test_insufficient_evidence_uses_effective_policy(self):
         from castlearq.main import compatibility_command
 
         result = _result(
@@ -397,13 +433,31 @@ class ReadOnlyCompatibilityCommandTests(unittest.TestCase):
         out = io.StringIO()
         with patch("castlearq.main.evaluate_model_compatibility", return_value=result):
             code = compatibility_command("m1", out=out, err=io.StringIO())
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
         text = out.getvalue()
         self.assertIn("Verdict: INSUFFICIENT_EVIDENCE", text)
         self.assertIn("runtime artifact support: UNKNOWN", text)
         self.assertIn("runtime backend support: UNKNOWN", text)
-        # UNKNOWN is never upgraded or downgraded by presentation.
+        self.assertIn("Operational admission", text)
+        self.assertIn("Verdict: insufficient_evidence", text)
         self.assertNotIn("FAILED", text)
+
+    def test_import_identity_unknown_is_reported_as_policy_admitted(self):
+        from castlearq.main import compatibility_command
+
+        result = _policy_result(
+            CompatibilityStatus.INSUFFICIENT_EVIDENCE,
+            [_check("artifact-model identity", CheckStatus.UNKNOWN)],
+            origin=EvaluationOrigin.LOCAL_IMPORT,
+        )
+        out = io.StringIO()
+        with patch("castlearq.main.evaluate_model_compatibility", return_value=result):
+            code = compatibility_command("local-label", out=out, err=io.StringIO())
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("artifact-model identity: UNKNOWN", text)
+        self.assertIn("Verdict: compatible", text)
+        self.assertIn("IMPORTED_IDENTITY_UNKNOWN_TOLERATED", text)
 
     def test_insufficient_evidence_with_a_real_failure_is_reported_as_denied(self):
         from castlearq.main import compatibility_command
@@ -452,7 +506,7 @@ class EvaluationErrorSemanticsTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies", return_value=object()
         ), patch(
-            "castlearq.main.evaluate_model_compatibility",
+            "castlearq.main.prepare_execute_evaluation",
             side_effect=ValueError("corrupt gguf"),
         ), patch("castlearq.main.execute_model") as execute:
             execute.side_effect = ExecuteAdmissionDeniedError(
@@ -461,15 +515,11 @@ class EvaluationErrorSemanticsTests(unittest.TestCase):
             code = execute_command("m1", "hi", out=out, err=err)
         self.assertEqual(code, 1)
         text = err.getvalue()
-        self.assertIn("Compatibility evaluation error:", text)
+        self.assertIn("Execute preparation error:", text)
         self.assertIn("ValueError", text)
         self.assertIn("corrupt gguf", text)
-        # Fail-closed is preserved: execution was reached with a blocked
-        # admission, so the gate refused and nothing ran.
-        admission = execute.call_args.kwargs["admission"]
-        self.assertEqual(admission.status, "blocked")
-        self.assertIsNone(admission.verdict)
-        # The failure is attributed to the evaluation, not to the policy.
+        # Preparation failed before a destination/evaluation package existed.
+        execute.assert_not_called()
         self.assertNotIn("Verdict:", text)
 
     def test_resolution_error_is_not_reported_as_a_verdict(self):
@@ -515,7 +565,11 @@ class AdmissionExplanationTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies", return_value=object()
         ), patch(
-            "castlearq.main.evaluate_model_compatibility", return_value=result
+            "castlearq.main.prepare_execute_evaluation",
+            return_value=SimpleNamespace(
+                evaluation=result,
+                admission=SimpleNamespace(status="evaluated", verdict="incompatible"),
+            ),
         ), patch(
             "castlearq.main.execute_model",
             side_effect=ExecuteAdmissionDeniedError(
@@ -538,15 +592,15 @@ class AdmissionExplanationTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies", return_value=object()
         ), patch(
-            "castlearq.main.evaluate_model_compatibility",
+            "castlearq.main.prepare_execute_evaluation",
             side_effect=RuntimeError("boom"),
         ), patch(
             "castlearq.main.execute_model",
-            side_effect=ExecuteAdmissionDeniedError("Execution denied"),
-        ):
+        ) as execute:
             code = execute_command("m1", "hi", out=out, err=err)
         self.assertEqual(code, 1)
-        self.assertEqual(err.getvalue().count("Compatibility evaluation error:"), 1)
+        self.assertIn("Execute preparation error:", err.getvalue())
+        execute.assert_not_called()
 
     def test_successful_execution_is_unchanged(self):
         from castlearq.main import execute_command
@@ -559,7 +613,11 @@ class AdmissionExplanationTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies", return_value=object()
         ), patch(
-            "castlearq.main.evaluate_model_compatibility", return_value=result
+            "castlearq.main.prepare_execute_evaluation",
+            return_value=SimpleNamespace(
+                evaluation=result,
+                admission=SimpleNamespace(status="evaluated", verdict="compatible"),
+            ),
         ), patch("castlearq.main.execute_model", return_value=success):
             code = execute_command("m1", "hi", out=out, err=err)
         self.assertEqual(code, 0)
@@ -572,9 +630,7 @@ class ExecutionPolicyTests(unittest.TestCase):
     """P1-2: the run/execute difference is explicit and protected."""
 
     def test_run_delegates_evaluation_and_admission(self):
-        """`run_model` delegates evaluation and admission to the application
-        boundary: it never references the evaluator or admission conversion
-        directly. `execute_command` references both directly."""
+        """`run_model` and `execute_command` use the policy admission boundary."""
         import ast
         from pathlib import Path
 
@@ -597,8 +653,10 @@ class ExecutionPolicyTests(unittest.TestCase):
             for child in ast.walk(functions["execute_command"])
             if isinstance(child, ast.Name)
         }
-        self.assertIn("evaluate_model_compatibility", execute_refs)
-        self.assertIn("to_admission", execute_refs)
+        self.assertIn("prepare_execute_evaluation", execute_refs)
+        self.assertNotIn("evaluate_model_compatibility", execute_refs)
+        self.assertNotIn("apply_policy_to_admission", execute_refs)
+        self.assertNotIn("to_admission", execute_refs)
 
     def test_both_commands_still_exist_and_are_not_renamed(self):
         code, out, _ = _cli("--help")

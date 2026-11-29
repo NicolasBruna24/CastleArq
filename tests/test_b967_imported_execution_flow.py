@@ -7,12 +7,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from castlearq.compatibility_domain import CheckStatus
+from castlearq.compatibility_domain import (
+    CheckStatus,
+    CompatibilityStatus,
+)
 from castlearq.evaluate_compatibility import (
     EvaluateCompatibilityDependencies,
+    EvaluateModelCompatibilityResult,
     evaluate_model_compatibility,
     to_admission,
 )
+from castlearq.initial_knowledge import INITIAL_KNOWLEDGE_REGISTRY
 from castlearq.execution import (
     ArtifactExecutionPreflight,
     ExecutionResult,
@@ -30,12 +35,12 @@ from castlearq.runtimes import (
     RuntimeCapability,
 )
 from castlearq.execute_model import (
-    EvaluationAdmission,
     ExecuteAdmissionDeniedError,
     ExecuteModelDependencies,
     execute_model,
 )
 from castlearq.runner import ModelRunner
+from castlearq.runtime_artifact_evidence import ArtifactObservation, RuntimeArtifactEvidence
 
 
 def _gguf(entries=(), *, version=3, magic=b"GGUF"):
@@ -86,6 +91,31 @@ class ImportedExecutionFlowTests(unittest.TestCase):
             prompt_input_modes=(PromptInputMode.ARGUMENT,),
             supports_one_shot=True,
             available=True,
+            compatibility_names=("llama.cpp",),
+        )
+
+    def _evaluate_imported(self, label):
+        evidence = RuntimeArtifactEvidence(
+            runtime_identity="/fake/llama",
+            runtime_version="v1",
+            artifact_reference="test-artifact",
+            artifact_format="GGUF",
+            artifact_architecture="qwen2",
+            backend="CPU",
+            observation=ArtifactObservation.POSITIVE,
+            provenance="test fixture",
+        )
+        return evaluate_model_compatibility(
+            label,
+            backend="CPU",
+            dependencies=EvaluateCompatibilityDependencies(
+                model_store=self.store,
+                models=(),
+                capability=self._capability(),
+                registry=INITIAL_KNOWLEDGE_REGISTRY,
+                integrate_fn=lambda: IntegrationResult(),
+                runtime_artifact_evidence_producer=lambda **_kwargs: evidence,
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -110,40 +140,28 @@ class ImportedExecutionFlowTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_imported_artifact_admits_via_evaluation(self):
-        result = self._import_artifact("qwen-3-8-27b")
-
+        imported = self._import_artifact("qwen-3-8-27b")
         entries = self.store.list_artifacts()
         self.assertEqual(len(entries), 1)
-        stored = entries[0]
-        self.assertIsNotNone(stored.artifact)
-        self.assertEqual(stored.artifact.content_id, result.content_id)
+        self.assertEqual(entries[0].artifact.content_id, imported.content_id)
 
-        capability = self._capability()
-
-        def evaluate_fn(**_kwargs):
-            strict_result = mock.Mock()
-            strict_result.status = "insufficient_evidence"
-            check = mock.Mock()
-            check.name = "artifact-model identity"
-            check.status = CheckStatus.UNKNOWN
-            strict_result.checks = (check,)
-            evaluation = mock.Mock()
-            evaluation.result = strict_result
-            return evaluation
-
-        eval_result = evaluate_model_compatibility(
-            "qwen-3-8-27b",
-            dependencies=EvaluateCompatibilityDependencies(
-                model_store=self.store,
-                models=(),
-                capability=capability,
-                integrate_fn=lambda: IntegrationResult(),
-                evaluate_fn=evaluate_fn,
-            ),
-        )
+        eval_result = self._evaluate_imported("qwen-3-8-27b")
 
         self.assertEqual(eval_result.status, "evaluated")
         self.assertTrue(eval_result.imported)
+        self.assertIsNotNone(eval_result.evaluation)
+        check_statuses = {
+            check.name: check.status for check in eval_result.evaluation.result.checks
+        }
+        self.assertEqual(len(check_statuses), len(eval_result.evaluation.result.checks))
+        self.assertIs(check_statuses["artifact-model identity"], CheckStatus.UNKNOWN)
+        self.assertTrue(
+            all(
+                status is CheckStatus.PASSED
+                for name, status in check_statuses.items()
+                if name != "artifact-model identity"
+            )
+        )
 
         admission = to_admission(eval_result)
         self.assertEqual(admission.status, "evaluated")
@@ -154,9 +172,12 @@ class ImportedExecutionFlowTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_imported_artifact_executes_with_admission(self):
-        result = self._import_artifact("qwen-3-8-27b")
+        self._import_artifact("qwen-3-8-27b")
         capability = self._capability()
-        admission = EvaluationAdmission(status="evaluated", verdict="compatible")
+        evaluated = self._evaluate_imported("qwen-3-8-27b")
+        self.assertTrue(evaluated.imported)
+        admission = to_admission(evaluated)
+        self.assertEqual(admission.verdict, "compatible")
 
         class TestRunner(ModelRunner):
             def run(self, executable_artifact, target, request):

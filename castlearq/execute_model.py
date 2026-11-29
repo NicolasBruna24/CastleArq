@@ -28,8 +28,13 @@ advisory only and is superseded).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
+import math
+import os
+import stat
 from typing import Any, Callable
+import weakref
 
 from .admission import EvaluationAdmission
 from .compatibility import (
@@ -43,6 +48,7 @@ from .execution import (
     ExecutableArtifact,
     ExecutionRequest,
     ExecutionResult,
+    validate_max_tokens,
     validate_execution_request,
 )
 from .execution_preparation import (
@@ -50,7 +56,7 @@ from .execution_preparation import (
     ExecutionPreparation,
     ExecutionPreparationDependencies,
     PreparationFailureError,
-    prepare_execution,
+    resolve_execution_target,
     require_evaluation_admission,
 )
 from .hardware import HardwareSnapshot, detect_hardware
@@ -70,7 +76,10 @@ from .runtimes import (
     detect_backends,
     detect_llama_capability,
 )
+from .runtime_devices import PhysicalDeviceIdentity, RuntimeDevice
+from .resolver import ResolvedModelArtifact
 from .selection import RuntimeBackendSelector
+from .selection import SelectionErrorCode
 
 __all__ = [
     "DEFAULT_EXECUTION_TIMEOUT_SECONDS",
@@ -78,7 +87,12 @@ __all__ = [
     "ExecuteAdmissionDeniedError",
     "ExecuteModelDependencies",
     "ExecutePreparationError",
+    "ExecutionDestinationError",
+    "ExecutionDestinationErrorCode",
+    "PreparedExecuteEvaluation",
+    "ResolvedExecutionDestination",
     "execute_model",
+    "resolve_execution_destination",
 ]
 
 #: Default one-shot timeout, mirroring the legacy ``run_once`` default.
@@ -98,7 +112,68 @@ class ExecutePreparationError(Exception):
 
 
 class ExecuteAdmissionDeniedError(ExecutePreparationError):
-    """The evaluation admission gate denied execution."""
+    """The evaluation admission gate denied execution.
+
+    Carries the structured information that originated the denial so HTTP
+    handlers can classify the refusal without re-evaluating or re-probing.
+    ``capability`` and ``admission`` are optional: call sites that do not have
+    them (e.g. direct calls to ``_check_admission`` without a prior
+    evaluation) leave them as ``None``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        capability: RuntimeCapability | None = None,
+        admission: EvaluationAdmission | None = None,
+        warnings: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, warnings=warnings)
+        self.capability = capability
+        self.admission = admission
+
+
+class ExecutionDestinationErrorCode(str, Enum):
+    """Stable categories for destination resolution failures."""
+
+    UNAVAILABLE = "destination_unavailable"
+    BACKEND_UNSUPPORTED = "backend_unsupported"
+    MODEL_NOT_FOUND = "model_not_found"
+
+
+class ExecutionDestinationError(ExecutePreparationError):
+    """The runtime or requested target could not be resolved safely."""
+
+    def __init__(
+        self, code: str, message: str, warnings: tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(message, warnings)
+        self.code = code
+
+
+SUPPORTED_EXECUTION_BACKENDS = ("CPU", "Vulkan", "SYCL")
+
+
+def validate_execution_backend(value: object | None) -> str | None:
+    """Validate an optional backend against the existing execution contract."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in SUPPORTED_EXECUTION_BACKENDS:
+        choices = ", ".join(SUPPORTED_EXECUTION_BACKENDS)
+        raise ValueError(f"backend must be one of: {choices}")
+    return value
+
+
+def validate_execution_timeout(value: object | None) -> float | None:
+    """Validate a positive finite timeout without changing the 600s default."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("timeout must be a positive number")
+    timeout = float(value)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number")
+    return timeout
 
 
 @dataclass(frozen=True)
@@ -118,6 +193,121 @@ class ExecuteModelDependencies:
     preflight_factory: Callable[[ModelStore], Any] | None = None
     selector: Any | None = None
     runner: ExecutionRunner | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedExecutionDestination:
+    """One concrete runtime target shared by strict evaluation and execution."""
+
+    requested_model_id: str
+    quantization: str | None
+    filename: str | None
+    model: ModelSpec
+    artifact: ArtifactSpec
+    executable_artifact: ExecutableArtifact
+    capability: RuntimeCapability
+    preparation: ExecutionPreparation
+    executable_fingerprint: tuple[int, int, int, int, int] | None
+
+    @property
+    def runtime(self) -> str:
+        return self.preparation.target.runtime
+
+    @property
+    def executable_path(self) -> str:
+        assert self.capability.executable_path is not None
+        return self.capability.executable_path
+
+    @property
+    def backend(self) -> str:
+        return self.preparation.target.backend
+
+    @property
+    def device(self) -> str | None:
+        return self.preparation.target.requested_device_argument
+
+    @property
+    def runtime_device(self) -> RuntimeDevice | None:
+        return self.preparation.target.runtime_device
+
+
+@dataclass(frozen=True)
+class PreparedExecuteEvaluation:
+    """Evaluation, admission, and the exact destination evaluated."""
+
+    destination: ResolvedExecutionDestination
+    evaluation: Any
+    admission: EvaluationAdmission
+    policy_diagnostics: Any | None
+    dependencies: ExecuteModelDependencies
+    _provenance: _PreparedExecutionProvenance | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __copy__(self) -> PreparedExecuteEvaluation:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> PreparedExecuteEvaluation:
+        memo[id(self)] = self
+        return self
+
+
+_PREPARED_EXECUTION_ISSUER = object()
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class _PreparedExecutionProvenance:
+    _prepared_ref: weakref.ReferenceType[PreparedExecuteEvaluation]
+    destination: ResolvedExecutionDestination
+    evaluation: Any
+    admission: EvaluationAdmission
+    dependencies: ExecuteModelDependencies
+
+    def __init__(
+        self,
+        prepared: PreparedExecuteEvaluation,
+        *,
+        _issuer: object,
+    ) -> None:
+        if _issuer is not _PREPARED_EXECUTION_ISSUER:
+            raise ValueError("prepared execution provenance is internal")
+        object.__setattr__(self, "_prepared_ref", weakref.ref(prepared))
+        object.__setattr__(self, "destination", prepared.destination)
+        object.__setattr__(self, "evaluation", prepared.evaluation)
+        object.__setattr__(self, "admission", prepared.admission)
+        object.__setattr__(self, "dependencies", prepared.dependencies)
+
+    def belongs_to(self, prepared: PreparedExecuteEvaluation) -> bool:
+        return (
+            self._prepared_ref() is prepared
+            and self.destination is prepared.destination
+            and self.evaluation is prepared.evaluation
+            and self.admission is prepared.admission
+            and self.dependencies is prepared.dependencies
+        )
+
+
+def _issue_prepared_execute_evaluation(
+    *,
+    destination: ResolvedExecutionDestination,
+    evaluation: Any,
+    admission: EvaluationAdmission,
+    policy_diagnostics: Any | None,
+    dependencies: ExecuteModelDependencies,
+) -> PreparedExecuteEvaluation:
+    """Mint a non-transferable package for one policy-evaluated destination."""
+    prepared = PreparedExecuteEvaluation(
+        destination=destination,
+        evaluation=evaluation,
+        admission=admission,
+        policy_diagnostics=policy_diagnostics,
+        dependencies=dependencies,
+    )
+    provenance = _PreparedExecutionProvenance(
+        prepared, _issuer=_PREPARED_EXECUTION_ISSUER
+    )
+    object.__setattr__(prepared, "_provenance", provenance)
+    return prepared
 
 
 def _runtime_status(capability: RuntimeCapability) -> RuntimeStatus:
@@ -152,7 +342,9 @@ def _check_admission(admission: EvaluationAdmission | None) -> None:
     try:
         require_evaluation_admission(admission)
     except AdmissionDeniedError as error:
-        raise ExecuteAdmissionDeniedError(error.message) from error
+        raise ExecuteAdmissionDeniedError(
+            error.message, admission=admission
+        ) from error
 
 
 def _fresh_capability(deps: ExecuteModelDependencies) -> RuntimeCapability:
@@ -223,10 +415,162 @@ def _preparation_dependencies(
     )
 
 
+def _executable_fingerprint(capability: RuntimeCapability) -> tuple[int, int, int, int, int]:
+    path = capability.executable_path
+    if not path or not os.path.isabs(path):
+        raise ExecutePreparationError("Runtime executable path must be absolute")
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise ExecutePreparationError(
+            f"Runtime executable is unavailable: {error}"
+        ) from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ExecutePreparationError(
+            "Runtime executable must be a regular non-symlink file"
+        )
+    if not os.access(path, os.X_OK):
+        raise ExecutePreparationError("Runtime executable is not executable")
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def resolve_execution_destination(
+    model_id: str,
+    *,
+    quantization: str | None = None,
+    filename: str | None = None,
+    backend_preference: str | None = None,
+    requested_device_id: str | None = None,
+    requested_physical_identity: PhysicalDeviceIdentity | None = None,
+    verify_executable: bool = True,
+    dependencies: ExecuteModelDependencies | None = None,
+    resolved_model_artifact: ResolvedModelArtifact | None = None,
+) -> ResolvedExecutionDestination:
+    """Resolve one executable artifact and concrete destination before evaluation."""
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise ExecutePreparationError("model_id must be a non-empty string")
+    try:
+        backend_preference = validate_execution_backend(backend_preference)
+    except ValueError as error:
+        raise ExecutionDestinationError(
+            ExecutionDestinationErrorCode.BACKEND_UNSUPPORTED.value, str(error)
+        ) from error
+
+    deps = dependencies if dependencies is not None else ExecuteModelDependencies()
+    store = deps.model_store if deps.model_store is not None else ModelStore()
+    models = deps.models if deps.models is not None else get_catalog()
+    resolved = resolved_model_artifact
+    if resolved is None:
+        resolver = ModelArtifactResolver(store, models=models)
+        try:
+            resolved = resolver.resolve(
+                model_id, quantization=quantization, filename=filename
+            )
+        except ModelArtifactResolutionError as error:
+            raise ExecutionDestinationError(
+                ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value, str(error)
+            ) from error
+        except Exception as error:
+            raise ExecutePreparationError(str(error)) from error
+    elif (
+        model_id not in {resolved.model.model_id, resolved.artifact.model_id}
+        or (filename is not None and filename != resolved.artifact.filename)
+        or (
+            quantization is not None
+            and quantization != resolved.artifact.quantization
+        )
+    ):
+        raise ExecutePreparationError(
+            "Resolved artifact does not match the requested model selectors"
+        )
+
+    if resolved.imported and resolved.path is None:
+        raise ExecutePreparationError(
+            "Imported artifact has no verified managed path in the model store"
+        )
+    try:
+        capability = _invocable_capability(_fresh_capability(deps))
+    except ExecutePreparationError as error:
+        raise ExecutionDestinationError(
+            ExecutionDestinationErrorCode.UNAVAILABLE.value, error.message
+        ) from error
+    try:
+        preparation = resolve_execution_target(
+            resolved.model,
+            resolved.artifact,
+            capability,
+            store,
+            requested_backend=backend_preference,
+            requested_device_id=requested_device_id,
+            requested_physical_identity=requested_physical_identity,
+            dependencies=_preparation_dependencies(deps),
+        )
+    except PreparationFailureError as error:
+        code = (
+            ExecutionDestinationErrorCode.BACKEND_UNSUPPORTED.value
+            if error.failure_code == SelectionErrorCode.BACKEND_UNSUPPORTED.value
+            else ExecutionDestinationErrorCode.UNAVAILABLE.value
+        )
+        raise ExecutionDestinationError(
+            code,
+            error.message,
+            warnings=(
+                *error.compatibility_warnings,
+                *error.selection_warnings,
+            ),
+        ) from error
+
+    target = preparation.target
+    if backend_preference is not None and target.backend != backend_preference:
+        raise ExecutionDestinationError(
+            ExecutionDestinationErrorCode.BACKEND_UNSUPPORTED.value,
+            "Requested backend is not the resolved destination: "
+            f"requested={backend_preference!r} selected={target.backend!r}",
+            warnings=(
+                *preparation.compatibility_warnings,
+                *preparation.selection_warnings,
+            ),
+        )
+    if verify_executable and (
+        not capability.supports_runtime_name(target.runtime)
+        or target.backend not in capability.supported_backends
+        or capability.backend_argument(
+            target.backend,
+            target.runtime_device.identifier if target.runtime_device is not None else None,
+        )
+        != target.requested_device_argument
+        or target.requested_backend != target.backend
+    ):
+        raise ExecutionDestinationError(
+            ExecutionDestinationErrorCode.UNAVAILABLE.value,
+            "Resolved execution destination does not match runtime capabilities",
+        )
+    fingerprint = _executable_fingerprint(capability) if verify_executable else None
+    return ResolvedExecutionDestination(
+        requested_model_id=model_id,
+        quantization=quantization,
+        filename=filename,
+        model=resolved.model,
+        artifact=resolved.artifact,
+        executable_artifact=preparation.executable_artifact,
+        capability=capability,
+        preparation=preparation,
+        executable_fingerprint=fingerprint,
+    )
+
+
 def _require_runner(
     deps: ExecuteModelDependencies,
     capability: RuntimeCapability,
     preparation: ExecutionPreparation,
+    *,
+    require_capability_identity: bool = False,
 ) -> ExecutionRunner:
     try:
         runner = create_runner(
@@ -240,7 +584,127 @@ def _require_runner(
         raise ExecutePreparationError(
             "ExecuteModel requires an ExecutionRunner implementation"
         )
+    runner_capability = getattr(runner, "capability", None)
+    if require_capability_identity and runner_capability is not capability:
+        raise ExecutePreparationError(
+            "Runner does not expose the exact runtime capability used by the "
+            "evaluated destination"
+        )
     return runner
+
+
+def _validate_prepared_evaluation(
+    prepared: PreparedExecuteEvaluation,
+) -> None:
+    """Verify that policy admission and strict evaluation match one target."""
+    if type(prepared) is not PreparedExecuteEvaluation:
+        raise ExecutePreparationError(
+            "Prepared execution evaluation has an invalid type"
+        )
+    provenance = prepared._provenance
+    if (
+        type(provenance) is not _PreparedExecutionProvenance
+        or not provenance.belongs_to(prepared)
+    ):
+        raise ExecutePreparationError(
+            "Prepared execution was not issued by the evaluation flow"
+        )
+    destination = prepared.destination
+    if destination.executable_fingerprint is None:
+        raise ExecutePreparationError(
+            "Prepared evaluation has no verified runtime executable"
+        )
+    result = prepared.evaluation
+    strict = getattr(result, "evaluation", None)
+    if (
+        getattr(result, "status", None) != "evaluated"
+        or strict is None
+        or getattr(result, "artifact", None) != destination.artifact
+        or getattr(result, "capability", None) is not destination.capability
+    ):
+        raise ExecutePreparationError(
+            "Strict evaluation does not belong to the resolved destination"
+        )
+    context = getattr(strict, "context", None)
+    runtime_knowledge = getattr(context, "runtime", None)
+    expected_backend = destination.backend.lower()
+    runtime_names = (
+        destination.capability.name,
+        *destination.capability.compatibility_names,
+    )
+    if (
+        getattr(context, "backend", None) != expected_backend
+        or getattr(runtime_knowledge, "name", None) not in runtime_names
+    ):
+        raise ExecutePreparationError(
+            "Strict evaluation runtime/backend differs from the resolved "
+            "destination"
+        )
+    evidence = getattr(result, "runtime_artifact_evidence", None)
+    if (
+        evidence is None
+        or evidence.runtime_identity != destination.executable_path
+        or evidence.runtime_version != destination.capability.version
+        or evidence.artifact_reference != destination.artifact.artifact_id
+        or evidence.artifact_format != destination.artifact.format
+        or evidence.backend != destination.device
+    ):
+        raise ExecutePreparationError(
+            "Runtime artifact observation does not match the resolved "
+            "destination"
+        )
+    expected_device = destination.runtime_device
+    if expected_device is not None:
+        observed_device = evidence.selected_device
+        if (
+            observed_device is None
+            or observed_device.identifier != expected_device.identifier
+            or evidence.backend_initialized is not True
+            or (
+                expected_device.name is not None
+                and observed_device.name != expected_device.name
+            )
+        ):
+            raise ExecutePreparationError(
+                "Observed Vulkan device does not match the resolved destination"
+            )
+        expected_identity = expected_device.physical_identity
+        if expected_identity is not None and expected_identity.verified:
+            actual_identity = observed_device.physical_identity
+            if (
+                actual_identity is None
+                or not actual_identity.verified
+                or not actual_identity.matches(expected_identity)
+            ):
+                raise ExecutePreparationError(
+                    "Observed PCI identity does not match the resolved destination"
+                )
+        elif (
+            expected_identity is not None
+            and expected_identity.pci_bdf is not None
+            and observed_device.physical_identity is not None
+            and observed_device.physical_identity.pci_bdf
+            != expected_identity.pci_bdf
+        ):
+            raise ExecutePreparationError(
+                "Observed PCI address does not match the resolved destination"
+            )
+    required_identity = destination.preparation.target.required_physical_identity
+    if required_identity is not None:
+        observed_identity = (
+            evidence.selected_device.physical_identity
+            if evidence.selected_device is not None
+            else None
+        )
+        if observed_identity is None or not observed_identity.matches(required_identity):
+            raise ExecutePreparationError(
+                "Observed PCI identity does not satisfy the requested physical device"
+            )
+    diagnostics = prepared.policy_diagnostics
+    if diagnostics is not None and diagnostics.evaluation is not strict:
+        raise ExecutePreparationError(
+            "Policy decision does not refer to the prepared strict evaluation"
+        )
 
 
 def execute_model(
@@ -250,8 +714,13 @@ def execute_model(
     quantization: str | None = None,
     filename: str | None = None,
     timeout_seconds: float | None = None,
+    max_tokens: int | None = None,
     backend_preference: str | None = None,
+    requested_device_id: str | None = None,
+    requested_physical_identity: PhysicalDeviceIdentity | None = None,
     admission: EvaluationAdmission | None = None,
+    destination: ResolvedExecutionDestination | None = None,
+    prepared_evaluation: PreparedExecuteEvaluation | None = None,
     dependencies: ExecuteModelDependencies | None = None,
 ) -> ExecutionResult:
     """Execute one prompt for one resolved model artifact.
@@ -267,91 +736,153 @@ def execute_model(
         raise ExecutePreparationError("model_id must be a non-empty string")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ExecutePreparationError("prompt must be a non-empty string")
+    try:
+        max_tokens = validate_max_tokens(max_tokens)
+    except ValueError as error:
+        raise ExecutePreparationError(str(error)) from error
+    try:
+        timeout_seconds = validate_execution_timeout(timeout_seconds)
+        backend_preference = validate_execution_backend(backend_preference)
+    except ValueError as error:
+        raise ExecutePreparationError(str(error)) from error
     deps = dependencies if dependencies is not None else ExecuteModelDependencies()
     timeout = (
         DEFAULT_EXECUTION_TIMEOUT_SECONDS
         if timeout_seconds is None
         else timeout_seconds
     )
-
-    store = deps.model_store if deps.model_store is not None else ModelStore()
-    models = deps.models if deps.models is not None else get_catalog()
-
-    # 1. Re-resolution: a previous evaluation is never an execution authority.
-    resolver = ModelArtifactResolver(store, models=models)
+    if prepared_evaluation is not None:
+        if type(prepared_evaluation) is not PreparedExecuteEvaluation:
+            raise ExecutePreparationError(
+                "Prepared execution evaluation has an invalid type"
+            )
+        if admission is not None and admission is not prepared_evaluation.admission:
+            raise ExecutePreparationError(
+                "Admission does not belong to the prepared evaluation"
+            )
+        if destination is not None and destination is not prepared_evaluation.destination:
+            raise ExecutePreparationError(
+                "Destination does not belong to the prepared evaluation"
+            )
+        admission = prepared_evaluation.admission
+        destination = prepared_evaluation.destination
+        # Dependency object identity ensures a composed runner/capability
+        # cannot be swapped after evaluation.
+        if prepared_evaluation.dependencies is not deps:
+            raise ExecutePreparationError(
+                "Execution dependencies differ from the prepared evaluation"
+            )
     try:
-        resolved = resolver.resolve(
-            model_id, quantization=quantization, filename=filename
-        )
-    except ModelArtifactResolutionError as error:
-        raise ExecutePreparationError(str(error)) from error
-    except Exception as error:  # any resolution failure is a preparation failure
-        raise ExecutePreparationError(str(error)) from error
-    model: ModelSpec = resolved.model
-    artifact: ArtifactSpec = resolved.artifact
-
-    # B9.67: an imported artifact must carry a verified managed path before
-    # anything else happens. Resolution already proved the file is inside the
-    # store, is a regular file and is not a symlink; this refuses to continue
-    # if that proof is ever absent. There is no fallback to the original
-    # import source, to a path rebuilt from the label, or to any user-supplied
-    # path: an import without a managed location simply does not execute.
-    if resolved.imported and resolved.path is None:
-        raise ExecutePreparationError(
-            "Imported artifact has no verified managed path in the model store"
-        )
-
-    # 2. Fresh capability, detected per invocation (never cached).
-    capability = _invocable_capability(_fresh_capability(deps))
-
-    try:
-        preparation = prepare_execution(
-            model,
-            artifact,
-            capability,
-            store,
-            admission=admission,
-            dependencies=_preparation_dependencies(deps),
-        )
+        require_evaluation_admission(admission)
     except AdmissionDeniedError as error:
         raise ExecuteAdmissionDeniedError(error.message) from error
-    except PreparationFailureError as error:
+    if prepared_evaluation is not None:
+        _validate_prepared_evaluation(prepared_evaluation)
+    if destination is None:
+        destination = resolve_execution_destination(
+            model_id,
+            quantization=quantization,
+            filename=filename,
+            backend_preference=backend_preference,
+            requested_device_id=requested_device_id,
+            requested_physical_identity=requested_physical_identity,
+            verify_executable=False,
+            dependencies=deps,
+        )
+    elif (
+        destination.requested_model_id != model_id
+        or destination.quantization != quantization
+        or destination.filename != filename
+    ):
         raise ExecutePreparationError(
-            error.message,
-            warnings=(
-                *error.compatibility_warnings,
-                *error.selection_warnings,
-            ),
-        ) from error
+            "Resolved destination does not belong to this model request"
+        )
+    if backend_preference is not None and destination.backend != backend_preference:
+        raise ExecutePreparationError(
+            "Requested backend differs from the evaluated destination: "
+            f"requested={backend_preference!r} selected={destination.backend!r}"
+        )
+    if requested_device_id is not None and (
+        destination.runtime_device is None
+        or destination.runtime_device.identifier != requested_device_id
+    ):
+        raise ExecutePreparationError(
+            "Requested Vulkan device differs from the evaluated destination"
+        )
+    required_identity = (
+        requested_physical_identity
+        or destination.preparation.target.required_physical_identity
+    )
+    if (
+        requested_physical_identity is not None
+        and destination.preparation.target.required_physical_identity
+        != requested_physical_identity
+    ):
+        raise ExecutePreparationError(
+            "Requested physical identity differs from the evaluated destination"
+        )
+    if required_identity is not None:
+        if prepared_evaluation is not None:
+            evidence = prepared_evaluation.evaluation.runtime_artifact_evidence
+            actual_identity = (
+                evidence.selected_device.physical_identity
+                if evidence is not None and evidence.selected_device is not None
+                else None
+            )
+        else:
+            actual_identity = (
+                destination.runtime_device.physical_identity
+                if destination.runtime_device is not None
+                else None
+            )
+        if actual_identity is None or not actual_identity.matches(required_identity):
+            raise ExecutePreparationError(
+                "Requested physical device identity is not verified by the evaluated destination"
+            )
 
-    executable_artifact = preparation.executable_artifact
+    if prepared_evaluation is not None:
+        store = deps.model_store if deps.model_store is not None else ModelStore()
+        try:
+            current_artifact = _preflight(deps, store).validate(destination.artifact)
+        except ArtifactPreflightError as error:
+            raise ExecutePreparationError(error.message) from error
+        if current_artifact != destination.executable_artifact:
+            raise ExecutePreparationError(
+                "Artifact preflight differs from the destination used for evaluation"
+            )
+        current_fingerprint = _executable_fingerprint(destination.capability)
+        if current_fingerprint != destination.executable_fingerprint:
+            raise ExecutePreparationError(
+                "Runtime executable changed after destination evaluation"
+            )
+
+    preparation = destination.preparation
+    executable_artifact = destination.executable_artifact
     target = preparation.target
+    capability = destination.capability
     warnings = (
         *preparation.compatibility_warnings,
         *preparation.selection_warnings,
     )
 
-    # 5. Caller preference: a wish about the selector's outcome, never a
-    #    target of our own and never a silent override of the selection.
-    if backend_preference is not None and target.backend != backend_preference:
-        raise ExecutePreparationError(
-            "Backend preference is not satisfied by the selected target: "
-            f"requested={backend_preference!r} selected={target.backend!r}",
-            warnings=warnings,
-        )
-
     request = ExecutionRequest(
-        artifact,
+        destination.artifact,
         prompt,
         target=target,
         timeout_seconds=timeout,
+        max_tokens=max_tokens,
     )
     try:
         validate_execution_request(request)
     except Exception as error:
         raise ExecutePreparationError(str(error), warnings=warnings) from error
 
-    runner = _require_runner(deps, capability, preparation)
+    runner = _require_runner(
+        deps,
+        capability,
+        preparation,
+        require_capability_identity=prepared_evaluation is not None,
+    )
     result = runner.run(executable_artifact, target, request)
     if not warnings:
         return result

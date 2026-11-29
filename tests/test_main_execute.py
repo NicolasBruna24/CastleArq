@@ -28,6 +28,7 @@ import ast
 import io
 import sys
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
@@ -35,6 +36,7 @@ from unittest.mock import patch
 from castlearq.evaluate_compatibility import EvaluateCompatibilityDependencies
 from castlearq.execute_model import ExecuteAdmissionDeniedError, ExecutePreparationError
 from castlearq.execution import ExecutionErrorCode, ExecutionErrorInfo, ExecutionResult
+from tests.evaluation_fixtures import evaluated_result
 
 USAGE = "Usage: python3 -m castlearq.main execute <model-id> <prompt>"
 
@@ -83,24 +85,17 @@ def _invoke(model_id, prompt, *, result=None, error=None, **forward):
     if result is None:
         result = _success_result()
 
-    strict_result = mock.Mock(status="compatible")
-    evaluation = mock.Mock(result=strict_result)
-    evaluation_result = mock.Mock(
-        model_id="m1",
-        artifact=None,
-        runtime="llama.cpp CLI",
-        capability=None,
-        evaluation=evaluation,
-        integration=None,
-        status="evaluated",
-        blocking_outcome=None,
+    evaluation_result = evaluated_result("m1")
+    prepared = SimpleNamespace(
+        evaluation=evaluation_result,
+        admission=SimpleNamespace(status="evaluated", verdict="compatible"),
     )
     deps = object()
     out, err = io.StringIO(), io.StringIO()
     with patch(
         "castlearq.main.compose_execute_model_dependencies", return_value=deps
     ) as compose, patch(
-        "castlearq.main.evaluate_model_compatibility", return_value=evaluation_result
+        "castlearq.main.prepare_execute_evaluation", return_value=prepared
     ) as evaluate, patch(
         "castlearq.main.execute_model", return_value=result, side_effect=error
     ) as execute:
@@ -148,6 +143,8 @@ class ExecutionSummaryProjectionTests(unittest.TestCase):
         evidence.source_stream = "stderr"
         evidence.runtime_version = "build-test"
         evidence.evidence_category = "final_count"
+        evidence.placement = mock.Mock(value="complete")
+        evidence.runtime_device = None
         return diagnostics, evidence
 
     def test_success_with_diagnostics_and_confirmed(self):
@@ -165,7 +162,7 @@ class ExecutionSummaryProjectionTests(unittest.TestCase):
         self.assertEqual(out, "the answer\n")
         self.assertIn("Requested backend: Vulkan", err)
         self.assertIn("Elapsed: 1.25 s", err)
-        self.assertIn("GPU placement: confirmed 23/23 layers", err)
+        self.assertIn("GPU placement: FULL 23/23 layers", err)
         self.assertIn("not measured GPU utilization", err)
 
     def test_failure_with_diagnostics_and_unknown(self):
@@ -202,7 +199,7 @@ class ExecutionSummaryProjectionTests(unittest.TestCase):
         self.assertIn("Requested backend: CPU", err)
         self.assertIn("Elapsed: 0.5 s", err)
         self.assertIn("GPU placement: unknown (nonzero_exit)", err)
-        self.assertIn("runtime exploded", err)
+        self.assertNotIn("runtime exploded", err)
         self.assertIn("Execute error: boom", err)
 
     def test_missing_diagnostics_and_evidence_are_unavailable(self):
@@ -224,6 +221,65 @@ class ExecutionSummaryProjectionTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "ok\n")
         self.assertEqual(err, "")
+
+    def test_summary_shows_reported_device_and_verified_pci_identity(self):
+        from types import SimpleNamespace
+
+        diagnostics, evidence = self._rich_result()
+        evidence.runtime_device = SimpleNamespace(
+            identifier="Vulkan1", name="Intel Graphics",
+            physical_identity=SimpleNamespace(
+                pci_bdf="0000:03:00.0", vendor_id="0x8086", device_id="0xe223",
+                status=SimpleNamespace(value="verified"),
+            ),
+        )
+        result = ExecutionResult(
+            True, 0, "answer\n", "", diagnostics=diagnostics,
+            offload_evidence=evidence,
+        )
+        _, _, err, *_ = _invoke("m1", "hi", result=result)
+        self.assertIn("Device identifier: Vulkan1", err)
+        self.assertIn("Device reported: Intel Graphics", err)
+        self.assertIn("Physical identity: VERIFIED", err)
+        self.assertIn("PCI BDF: 0000:03:00.0", err)
+        self.assertIn("PCI vendor/device: 0x8086/0xe223", err)
+
+    def test_unknown_and_conflict_identity_are_presented_explicitly(self):
+        from types import SimpleNamespace
+
+        for state in ("unknown", "conflict"):
+            with self.subTest(state=state):
+                diagnostics, evidence = self._rich_result()
+                evidence.runtime_device = SimpleNamespace(
+                    identifier="Vulkan0", name="Intel Graphics",
+                    physical_identity=SimpleNamespace(
+                        pci_bdf=None, vendor_id=None, device_id=None,
+                        status=SimpleNamespace(value=state),
+                    ),
+                )
+                result = ExecutionResult(
+                    True, 0, "answer\n", "", diagnostics=diagnostics,
+                    offload_evidence=evidence,
+                )
+                _, _, err, *_ = _invoke("m1", "hi", result=result)
+                self.assertIn(f"Physical identity: {state.upper()}", err)
+
+    def test_summary_distinguishes_partial_and_no_offload(self):
+        for placement, status, expected in (
+            ("partial", "confirmed", "GPU placement: PARTIAL 12/23 layers"),
+            ("none", "not_confirmed", "GPU placement: NONE"),
+        ):
+            with self.subTest(placement=placement):
+                diagnostics, evidence = self._rich_result()
+                evidence.placement = mock.Mock(value=placement)
+                evidence.status = mock.Mock(value=status)
+                evidence.offloaded_layers = 12 if placement == "partial" else 0
+                result = ExecutionResult(
+                    True, 0, "answer\n", "", diagnostics=diagnostics,
+                    offload_evidence=evidence,
+                )
+                _, _, err, *_ = _invoke("m1", "hi", result=result)
+                self.assertIn(expected, err)
 
     def test_preparation_error_shows_no_summary(self):
         from castlearq.execute_model import ExecutePreparationError
@@ -252,7 +308,8 @@ class RegistrationTests(unittest.TestCase):
             code, _, _ = _run_cli("execute", "m1", "hello")
         self.assertEqual(code, 0)
         caller.assert_called_once_with(
-            "m1", "hello", quantization=None, filename=None, model_store=None
+            "m1", "hello", quantization=None, filename=None,
+            max_tokens=None, backend=None, timeout_seconds=None, model_store=None
         )
 
 
@@ -291,8 +348,10 @@ class ApplicationCallTests(unittest.TestCase):
     """T4-T8: forwarding, evaluation admission, composition, dependency identity."""
 
     def _evaluation(self, verdict="compatible"):
-        strict_result = mock.Mock(status=verdict)
-        evaluation = mock.Mock(result=strict_result)
+        strict_result = mock.Mock(status=verdict, checks=(), conditions=())
+        evaluation = mock.Mock(
+            result=strict_result, projection=mock.Mock(conflicts=())
+        )
         return mock.Mock(
             model_id="m1",
             artifact=None,
@@ -308,6 +367,12 @@ class ApplicationCallTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies"
         ) as compose, patch(
+            "castlearq.main.prepare_execute_evaluation",
+            return_value=SimpleNamespace(
+                evaluation=self._evaluation(),
+                admission=SimpleNamespace(status="evaluated", verdict="compatible"),
+            ),
+        ), patch(
             "castlearq.main.execute_model", return_value=_success_result()
         ) as execute:
             from castlearq.main import main
@@ -333,6 +398,41 @@ class ApplicationCallTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(execute.call_args.kwargs["filename"], "a.gguf")
 
+    def test_max_tokens_is_forwarded_from_cli(self):
+        code, _, _, _, execute = self._through_cli(
+            "execute", "m1", "hi", "--max-tokens", "41"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(execute.call_args.kwargs["max_tokens"], 41)
+
+    def test_backend_and_timeout_are_forwarded_from_cli(self):
+        code, _, err, _, execute = self._through_cli(
+            "execute", "m1", "hi", "--backend", "CPU", "--timeout", "37"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(execute.call_args.kwargs["backend_preference"], "CPU")
+        self.assertEqual(execute.call_args.kwargs["timeout_seconds"], 37.0)
+
+    def test_cli_rejects_unsupported_backend_and_invalid_timeout(self):
+        for args in (
+            ("--backend", "cuda"),
+            ("--backend", "CPU", "--timeout", "0"),
+        ):
+            with self.subTest(args=args):
+                code, _, err = _run_cli("execute", "m1", "hi", *args)
+                self.assertEqual(code, 2)
+                self.assertRegex(err, "backend|timeout")
+
+    def test_max_tokens_cli_rejects_zero(self):
+        code, _, err = _run_cli("execute", "m1", "hi", "--max-tokens", "0")
+        self.assertEqual(code, 2)
+        self.assertIn("max_tokens must be greater than zero", err)
+
+    def test_omitted_max_tokens_preserves_runtime_default(self):
+        code, _, _, _, execute = self._through_cli("execute", "m1", "hi")
+        self.assertEqual(code, 0)
+        self.assertIsNone(execute.call_args.kwargs["max_tokens"])
+
     def test_composition_runs_once_per_invocation(self):  # T6
         from castlearq.main import main
 
@@ -340,6 +440,12 @@ class ApplicationCallTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies"
         ) as compose, patch(
+            "castlearq.main.prepare_execute_evaluation",
+            return_value=SimpleNamespace(
+                evaluation=self._evaluation(),
+                admission=SimpleNamespace(status="evaluated", verdict="compatible"),
+            ),
+        ) as evaluate, patch(
             "castlearq.main.execute_model", return_value=_success_result()
         ):
             for _ in range(2):
@@ -361,12 +467,10 @@ class ApplicationCallTests(unittest.TestCase):
         # store selected for this invocation reaches it; with no `--model-store`
         # the holder is empty and the use case behaves exactly as before.
         evaluate.assert_called_once_with(
-            "m1",
-            quantization=None,
-            filename=None,
-            dependencies=EvaluateCompatibilityDependencies(model_store=None),
+            "m1", quantization=None, filename=None, backend_preference=None,
+            dependencies=mock.ANY,
         )
-        admission = execute.call_args.kwargs["admission"]
+        admission = execute.call_args.kwargs["prepared_evaluation"].admission
         self.assertEqual(admission.status, "evaluated")
         self.assertEqual(admission.verdict, "compatible")
 
@@ -374,6 +478,12 @@ class ApplicationCallTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies"
         ) as compose, patch(
+            "castlearq.main.prepare_execute_evaluation",
+            return_value=SimpleNamespace(
+                evaluation=self._evaluation(),
+                admission=SimpleNamespace(status="evaluated", verdict="compatible"),
+            ),
+        ), patch(
             "castlearq.main.execute_model", return_value=_success_result()
         ) as execute:
             from castlearq.main import execute_command
@@ -416,7 +526,7 @@ class ExecutionResultProjectionTests(unittest.TestCase):
         code, out, err, _, _, _ = _invoke("m1", "hi", result=_failure_result())
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
-        self.assertIn("runtime exploded", err)
+        self.assertNotIn("runtime exploded", err)
         self.assertIn("Execute error: process failed", err)
 
 
@@ -443,7 +553,7 @@ class PreparationErrorProjectionTests(unittest.TestCase):
         with patch(
             "castlearq.main.compose_execute_model_dependencies", return_value=object()
         ), patch(
-            "castlearq.main.evaluate_model_compatibility", side_effect=RuntimeError
+            "castlearq.main.prepare_execute_evaluation", side_effect=RuntimeError
         ) as evaluate, patch(
             "castlearq.main.execute_model", side_effect=ExecuteAdmissionDeniedError(
                 "Execution denied by evaluation admission; deny-by-default applies"
@@ -452,10 +562,8 @@ class PreparationErrorProjectionTests(unittest.TestCase):
             code = execute_command("m1", "hi", out=out, err=err)
         self.assertEqual(code, 1)
         evaluate.assert_called_once()
-        admission = execute.call_args.kwargs["admission"]
-        self.assertEqual(admission.status, "blocked")
-        self.assertIsNone(admission.verdict)
-        self.assertIn("Execute error: Execution denied", err.getvalue())
+        execute.assert_not_called()
+        self.assertIn("Execute preparation error: RuntimeError", err.getvalue())
 
     def test_blocked_projection_still_reaches_execute_gate(self):
         code, _, err, _, execute, _ = _invoke(
@@ -464,7 +572,10 @@ class PreparationErrorProjectionTests(unittest.TestCase):
             error=ExecuteAdmissionDeniedError("Execution denied"),
         )
         self.assertEqual(code, 1)
-        self.assertEqual(execute.call_args.kwargs["admission"].status, "evaluated")
+        self.assertEqual(
+            execute.call_args.kwargs["prepared_evaluation"].admission.status,
+            "evaluated",
+        )
         self.assertIn("Execute error: Execution denied", err)
 
     def test_unexpected_exception_propagates_unchanged(self):
@@ -534,7 +645,7 @@ class StructuralBoundaryTests(unittest.TestCase):
         for node in self.tree.body:
             if isinstance(node, ast.ImportFrom) and node.module in (
                 "application_wiring",
-                "evaluate_compatibility",
+                "execution_flow",
                 "execute_model",
             ):
                 received[node.module] = {alias.name for alias in node.names}
@@ -555,18 +666,13 @@ class StructuralBoundaryTests(unittest.TestCase):
                     # exactly this one name; no provider is imported.
                     "compose_catalog_query_service",
                 },
-                "evaluate_compatibility": {
-                    # B9.74 adds the use case's own dependency holder: the store
-                    # selected for the invocation has to reach the evaluation
-                    # through the ratified seam, not through a second one.
-                    "EvaluateCompatibilityDependencies",
-                    "evaluate_model_compatibility",
-                    "to_admission",
-                },
+                "execution_flow": {"prepare_execute_evaluation"},
                 "execute_model": {
                     "ExecuteAdmissionDeniedError",
                     "ExecutePreparationError",
                     "execute_model",
+                    "validate_execution_backend",
+                    "validate_execution_timeout",
                 },
             },
         )

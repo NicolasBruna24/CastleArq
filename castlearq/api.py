@@ -121,27 +121,40 @@ import json
 import logging
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from .chat import ChatSessionClosedError, ChatSessionError
 from .evaluate_compatibility import evaluate_model_compatibility, to_admission
+from .evaluation_admission import apply_policy_to_admission
 from .application_wiring import compose_execute_model_dependencies
 from .admission import EvaluationAdmission
 from .execute_model import (
     ExecuteAdmissionDeniedError,
     ExecutePreparationError,
+    ExecutionDestinationError,
+    ExecutionDestinationErrorCode,
     _check_admission,
     execute_model,
+    validate_execution_backend,
 )
-from .execution import ExecutionDiagnostics, ExecutionResult, RuntimeMetrics
+from .execution_flow import prepare_execute_evaluation
+from .execution import (
+    ExecutionDiagnostics,
+    ExecutionResult,
+    RuntimeMetrics,
+    validate_max_tokens,
+)
+from .offload_evidence import GpuOffloadEvidence
+from .runtime_devices import RuntimeDevice
 from .model_catalog import get_catalog
 from .model_identity import downloadable_locator
 from .model_store import ModelStore, StoredArtifact
 from .version import get_version
 from .models import ModelSpec
+from .runtimes import RuntimeAvailability
 from .run_service import (
     ChatDependencies,
     ChatLaunchFailedError,
@@ -150,6 +163,7 @@ from .run_service import (
     RunPreparationFailedError,
     open_chat_session,
 )
+from .resolver import ModelArtifactResolutionError, ModelArtifactResolver
 
 # Module-level logger for infrastructure paths that run outside a request
 # handler (registry bookkeeping, shutdown) and therefore cannot use the
@@ -194,6 +208,46 @@ MAX_REQUEST_BODY_BYTES = 1024 * 1024
 # bytes are discarded chunk by chunk).
 DRAIN_CAP_BYTES = 8 * 1024 * 1024
 _DRAIN_CHUNK_BYTES = 64 * 1024
+
+# Stable, machine-readable error codes for CastleArq Core HTTP responses.
+# These are additive to the human-readable ``error`` message: callers can
+# rely on ``error_code`` for programmatic handling while ``error`` may evolve
+# freely. Codes are stable across versions.
+ERROR_CODE_REQUEST_INVALID = "REQUEST_INVALID"
+ERROR_CODE_MODEL_NOT_FOUND = "MODEL_NOT_FOUND"
+ERROR_CODE_ROUTE_NOT_FOUND = "ROUTE_NOT_FOUND"
+ERROR_CODE_CHAT_SESSION_NOT_FOUND = "CHAT_SESSION_NOT_FOUND"
+ERROR_CODE_LOCK_BUSY = "LOCK_BUSY"
+ERROR_CODE_RUNTIME_NOT_FOUND = "RUNTIME_NOT_FOUND"
+ERROR_CODE_RUNTIME_UNUSABLE = "RUNTIME_UNUSABLE"
+ERROR_CODE_MODEL_INCOMPATIBLE = "MODEL_INCOMPATIBLE"
+ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE = "ADMISSION_INSUFFICIENT_EVIDENCE"
+ERROR_CODE_ADMISSION_NOT_EVALUATED = "ADMISSION_NOT_EVALUATED"
+ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE = "EXECUTION_DESTINATION_UNAVAILABLE"
+ERROR_CODE_EXECUTION_PREPARATION_FAILED = "EXECUTION_PREPARATION_FAILED"
+ERROR_CODE_EVALUATION_ERROR = "EVALUATION_ERROR"
+ERROR_CODE_INTERNAL_ERROR = "INTERNAL_ERROR"
+ERROR_CODE_EXECUTION_FAILED = "EXECUTION_FAILED"
+
+
+#: Keys that callers must never be able to overwrite through ``**extra``.
+_RESERVED_ERROR_KEYS = frozenset({"error", "error_code"})
+
+
+def _error_body(code: str, message: str, **extra: object) -> dict[str, object]:
+    """Build a JSON error body with a stable ``error_code``.
+
+    ``error_code`` identifies the cause of the error in a stable,
+    machine-readable way. ``error`` remains a human-readable message that
+    may evolve freely. Additional keyword arguments are folded into the
+    body verbatim (e.g. ``admission``). Reserved keys ``error`` and
+    ``error_code`` are never overwritten by extra fields.
+    """
+    body: dict[str, object] = {"error": message, "error_code": code}
+    for key, value in extra.items():
+        if key not in _RESERVED_ERROR_KEYS:
+            body[key] = value
+    return body
 
 
 def _drain_request_body(rfile, length: int) -> None:
@@ -321,7 +375,7 @@ class ArtifactDTO:
 
 
 _RUN_REQUEST_FIELDS = frozenset(
-    {"model_id", "prompt", "quantization", "filename", "timeout"}
+    {"model_id", "prompt", "quantization", "filename", "timeout", "max_tokens", "backend"}
 )
 
 
@@ -334,6 +388,8 @@ class RunRequestDTO:
     quantization: str | None = None
     filename: str | None = None
     timeout: float | None = None
+    max_tokens: int | None = None
+    backend: str | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +408,7 @@ class RunResponseDTO:
     warnings: tuple[str, ...]
     execution: dict[str, object] | None = None
     runtime_metrics: dict[str, object] | None = None
+    execution_evidence: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -361,6 +418,7 @@ class RunResponseDTO:
             "warnings": list(self.warnings),
             "execution": self.execution,
             "runtime_metrics": self.runtime_metrics,
+            "execution_evidence": self.execution_evidence,
         }
 
 
@@ -401,12 +459,28 @@ def parse_run_request(payload: object) -> RunRequestDTO:
         ):
             raise ValueError("timeout must be a positive number")
         timeout = float(timeout)
+    try:
+        backend = validate_execution_backend(payload.get("backend"))
+    except ValueError as error:
+        raise ValueError(str(error)) from error
+    try:
+        if "max_tokens" in payload and payload["max_tokens"] is None:
+            raise ValueError("max_tokens must be a positive integer")
+        max_tokens = (
+            validate_max_tokens(payload["max_tokens"])
+            if "max_tokens" in payload
+            else None
+        )
+    except ValueError as error:
+        raise ValueError(str(error)) from error
     return RunRequestDTO(
         model_id=model_id,
         prompt=prompt,
         quantization=quantization,
         filename=filename,
         timeout=timeout,
+        max_tokens=max_tokens,
+        backend=backend,
     )
 
 
@@ -779,6 +853,71 @@ def _runtime_metrics_projection(
     }
 
 
+def _device_projection(device: RuntimeDevice | None) -> dict[str, object] | None:
+    """Allow-list process-reported device facts; never infer a device."""
+    if device is None:
+        return None
+    return {"identifier": device.identifier, "name": device.name}
+
+
+def _physical_identity_projection(
+    device: RuntimeDevice | None,
+) -> dict[str, object] | None:
+    """Project PCI identity independently from the runtime device reference."""
+    if device is None:
+        return None
+    identity = device.physical_identity
+    return {
+        "status": identity.status.value if identity is not None else "unknown",
+        "pci_bdf": identity.pci_bdf if identity is not None else None,
+        "vendor_id": (
+            identity.vendor_id.removeprefix("0x").lower()
+            if identity is not None and identity.vendor_id is not None else None
+        ),
+        "device_id": (
+            identity.device_id.removeprefix("0x").lower()
+            if identity is not None and identity.device_id is not None else None
+        ),
+    }
+
+
+def _offload_projection(
+    evidence: GpuOffloadEvidence | None,
+) -> dict[str, object]:
+    """Project classified layer-placement evidence without re-parsing logs."""
+    placement = (
+        {"complete": "full"}.get(evidence.placement.value, evidence.placement.value)
+        if evidence is not None else "unknown"
+    )
+    return {
+        "status": placement,
+        "layers_offloaded": evidence.offloaded_layers if evidence is not None else None,
+        "layers_total": evidence.total_layers if evidence is not None else None,
+        "reason": evidence.evidence_category if evidence is not None else "no_evidence",
+    }
+
+
+def _execution_evidence_projection(
+    result: ExecutionResult,
+) -> dict[str, object]:
+    """Public, bounded projection of final-run backend/device/offload facts."""
+    evidence = getattr(result, "offload_evidence", None)
+    device = evidence.runtime_device if evidence is not None else None
+    diagnostics = result.diagnostics
+    backend = (evidence.backend if evidence is not None else None)
+    if backend is None and diagnostics is not None:
+        backend = diagnostics.requested_backend
+    if isinstance(backend, str):
+        backend = backend.lower()
+        backend = "Vulkan" if backend == "vulkan" else backend.upper()
+    return {
+        "backend": backend,
+        "device": _device_projection(device),
+        "physical_identity": _physical_identity_projection(device),
+        "offload": _offload_projection(evidence),
+    }
+
+
 def run_response_from_execution(
     model_id: str, result: ExecutionResult
 ) -> RunResponseDTO:
@@ -800,6 +939,7 @@ def run_response_from_execution(
         warnings=tuple(result.warnings),
         execution=_execution_projection(result.diagnostics),
         runtime_metrics=_runtime_metrics_projection(result.runtime_metrics),
+        execution_evidence=_execution_evidence_projection(result),
     )
 
 
@@ -822,12 +962,32 @@ def _admission_body(admission: EvaluationAdmission) -> dict[str, object]:
 
 def _admission_denied_body(
     admission: EvaluationAdmission,
+    *,
+    error_code: str | None = None,
 ) -> dict[str, object]:
-    """B9.51 section 5.3: the 403 body for a completed-but-denied evaluation."""
-    return {
-        "error": "execution refused by compatibility admission",
-        "admission": _admission_body(admission),
-    }
+    """B9.51 section 5.3: the 403 body for a completed-but-denied evaluation.
+
+    When ``error_code`` is not given, it is inferred from
+    ``admission.status``/``admission.verdict``:
+    ``verdict="blocked"`` -> ``MODEL_INCOMPATIBLE``,
+    ``verdict="insufficient_evidence"`` -> ``ADMISSION_INSUFFICIENT_EVIDENCE``,
+    otherwise (``verdict is None``) -> ``ADMISSION_NOT_EVALUATED``.
+    Callers that know the precise reason (e.g. runtime unavailable) may pass
+    a more specific code explicitly.
+    """
+    if error_code is None:
+        verdict = admission.verdict
+        if verdict == "blocked":
+            error_code = ERROR_CODE_MODEL_INCOMPATIBLE
+        elif verdict == "insufficient_evidence":
+            error_code = ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE
+        else:
+            error_code = ERROR_CODE_ADMISSION_NOT_EVALUATED
+    return _error_body(
+        error_code,
+        "execution refused by compatibility admission",
+        admission=_admission_body(admission),
+    )
 
 
 #: B9.51 section 5.2 keeps ``404`` for "model id not in the local catalog",
@@ -849,10 +1009,11 @@ def _evaluation_failed_body() -> dict[str, object]:
     ever minted, so nothing was authorized. The cause stays in the server log
     -- no exception type, message, traceback or path reaches the client.
     """
-    return {
-        "error": "compatibility evaluation failed",
-        "admission": {"status": "blocked", "verdict": None},
-    }
+    return _error_body(
+        ERROR_CODE_EVALUATION_ERROR,
+        "compatibility evaluation failed",
+        admission={"status": "blocked", "verdict": None},
+    )
 
 
 def _model_dto(spec: ModelSpec) -> ModelDTO:
@@ -977,10 +1138,16 @@ def _make_handler(
             except ValueError:
                 length = -1
             if length > MAX_REQUEST_BODY_BYTES:
-                self._send_json(413, {"error": "request body too large"})
+                self._send_json(
+                    413,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "request body too large"),
+                )
                 return True
             if length > 0:
-                self._send_json(400, {"error": "GET requests must not include a body"})
+                self._send_json(
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "GET requests must not include a body"),
+                )
                 return True
             return False
 
@@ -997,16 +1164,23 @@ def _make_handler(
             elif path.startswith("/v1/chat/sessions/"):
                 remainder = path[len("/v1/chat/sessions/"):]
                 if not remainder or "/" in remainder:
-                    self._send_json(404, {"error": "not found"})
+                    self._send_json(
+                        404, _error_body(ERROR_CODE_ROUTE_NOT_FOUND, "not found")
+                    )
                     return
                 try:
                     session_id = parse_session_id(remainder)
                 except ValueError as error:
-                    self._send_json(400, {"error": str(error)})
+                    self._send_json(
+                        400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                    )
                     return
                 entry = sessions.get(session_id)
                 if entry is None:
-                    self._send_json(404, {"error": "chat session not found"})
+                    self._send_json(
+                        404,
+                        _error_body(ERROR_CODE_CHAT_SESSION_NOT_FOUND, "chat session not found"),
+                    )
                     return
                 dto = ChatSessionResponseDTO(
                     session_id=session_id,
@@ -1016,7 +1190,9 @@ def _make_handler(
                 )
                 self._send_json(200, dto.to_json())
             else:
-                self._send_json(404, {"error": "not found"})
+                self._send_json(
+                    404, _error_body(ERROR_CODE_ROUTE_NOT_FOUND, "not found")
+                )
 
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
             try:
@@ -1028,7 +1204,9 @@ def _make_handler(
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
 
@@ -1047,15 +1225,22 @@ def _make_handler(
                 length = int(raw_length)
             except ValueError:
                 self._body_error_sent = True
-                self._send_json(400, {"error": "invalid Content-Length"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "invalid Content-Length")
+                )
                 return None
             if length < 0:
                 self._body_error_sent = True
-                self._send_json(400, {"error": "invalid Content-Length"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "invalid Content-Length")
+                )
+                return None
                 return None
             if length > MAX_REQUEST_BODY_BYTES:
                 self._body_error_sent = True
-                self._send_json(413, {"error": "request body too large"})
+                self._send_json(
+                    413, _error_body(ERROR_CODE_REQUEST_INVALID, "request body too large")
+                )
                 # Let the client finish its upload and read the 413 instead
                 # of closing on its in-flight bytes (TCP RST → client-side
                 # BrokenPipeError). Bounded; oversized beyond the cap closes
@@ -1068,7 +1253,9 @@ def _make_handler(
                 return self.rfile.read(length)
             except OSError:
                 self._body_error_sent = True
-                self._send_json(400, {"error": "could not read request body"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "could not read request body")
+                )
                 return None
 
         def _read_json_body(self) -> object | None:
@@ -1081,15 +1268,21 @@ def _make_handler(
                 # ``_read_body`` already answered (invalid length / 413 / read
                 # error).
                 if not getattr(self, "_body_error_sent", False):
-                    self._send_json(400, {"error": "request body is required"})
+                    self._send_json(
+                        400, _error_body(ERROR_CODE_REQUEST_INVALID, "request body is required")
+                    )
                 return None
             if not raw.strip():
-                self._send_json(400, {"error": "request body is required"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "request body is required")
+                )
                 return None
             try:
                 return json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                self._send_json(400, {"error": "invalid JSON"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "invalid JSON")
+                )
                 return None
 
         def _admit_or_respond(
@@ -1129,17 +1322,39 @@ def _make_handler(
                 )
                 self._send_json(500, _evaluation_failed_body())
                 return None
-            admission = to_admission(evaluation)
+            admission = apply_policy_to_admission(evaluation).admission
             # 404 is answered BEFORE the gate (see _MODEL_NOT_FOUND_PREFIX):
             # a model that does not exist is not "incompatible", it is absent.
+            blocking_outcome = str(getattr(evaluation, "blocking_outcome", "") or "")
             if (
                 getattr(evaluation, "status", "") == "blocked"
-                and str(getattr(evaluation, "blocking_outcome", "") or "").startswith(
-                    _MODEL_NOT_FOUND_PREFIX
-                )
+                and blocking_outcome.startswith(_MODEL_NOT_FOUND_PREFIX)
             ):
                 self._send_json(
-                    404, {"error": evaluation.blocking_outcome}
+                    404,
+                    _error_body(ERROR_CODE_MODEL_NOT_FOUND, evaluation.blocking_outcome),
+                )
+                return None
+            # Runtime unavailable: distinguish not-found from unusable using
+            # the availability captured in the evaluation's capability by
+            # evaluate_model_compatibility. Never infer from status/verdict
+            # alone; the real runtime result is the source of truth.
+            capability = getattr(evaluation, "capability", None)
+            if (
+                getattr(evaluation, "status", "") == "blocked"
+                and blocking_outcome.startswith("Runtime is not available:")
+                and capability is not None
+            ):
+                if capability.availability is RuntimeAvailability.NOT_FOUND:
+                    err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                elif capability.availability is RuntimeAvailability.FOUND_UNUSABLE:
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                else:
+                    # Fallback for unexpected availability states: unusable.
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                self._send_json(
+                    403,
+                    _admission_denied_body(admission, error_code=err_code),
                 )
                 return None
             try:
@@ -1152,6 +1367,122 @@ def _make_handler(
                 self._send_json(403, _admission_denied_body(admission))
                 return None
             return admission
+
+        def _prepare_run_or_respond(self, request: RunRequestDTO):
+            """Resolve the run target before strict evaluation and admission."""
+            dependencies = compose_execute_model_dependencies(model_store=store)
+            try:
+                prepared = prepare_execute_evaluation(
+                    request.model_id,
+                    quantization=request.quantization,
+                    filename=request.filename,
+                    backend_preference=request.backend,
+                    dependencies=dependencies,
+                )
+            except ExecutionDestinationError as error:
+                # A requested backend is never replaced with another target.
+                status = (
+                    404
+                    if error.code == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value
+                    else 422
+                )
+                if error.code == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value:
+                    err_code = ERROR_CODE_MODEL_NOT_FOUND
+                else:
+                    err_code = ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE
+                self._send_json(
+                    status, _error_body(err_code, error.message)
+                )
+                return None
+            except ExecuteAdmissionDeniedError as error:
+                # Structured classification of the admission denial using the
+                # capability carried by the exception. ``prepared`` does not
+                # exist yet because ``prepare_execute_evaluation`` raised before
+                # returning. Only NOT_FOUND and FOUND_UNUSABLE are mapped to
+                # the specific 403 codes; UNKNOWN/PROBE_ERROR/None/AVAILABLE
+                # fall through to the generic 422 preparation failure.
+                capability = getattr(error, "capability", None)
+                availability = (
+                    getattr(capability, "availability", None)
+                    if capability is not None
+                    else None
+                )
+                if availability is RuntimeAvailability.NOT_FOUND:
+                    err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                    admission = getattr(error, "admission", None)
+                    self._send_json(
+                        403, _admission_denied_body(admission, error_code=err_code)
+                    )
+                    return None
+                if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                    admission = getattr(error, "admission", None)
+                    self._send_json(
+                        403, _admission_denied_body(admission, error_code=err_code)
+                    )
+                    return None
+                self._send_json(
+                    422,
+                    _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                )
+                return None
+            except ExecutePreparationError as error:
+                self._send_json(
+                    422,
+                    _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                )
+                return None
+            except Exception as error:
+                self.log_error(
+                    "compatibility evaluation failed for %s: %r",
+                    request.model_id,
+                    error,
+                )
+                self._send_json(500, _evaluation_failed_body())
+                return None
+
+            evaluation = prepared.evaluation
+            if (
+                getattr(evaluation, "status", "") == "blocked"
+                and str(getattr(evaluation, "blocking_outcome", "") or "").startswith(
+                    _MODEL_NOT_FOUND_PREFIX
+                )
+            ):
+                self._send_json(
+                    404,
+                    _error_body(ERROR_CODE_MODEL_NOT_FOUND, evaluation.blocking_outcome),
+                )
+                return None
+            try:
+                _check_admission(prepared.admission)
+            except ExecuteAdmissionDeniedError as error:
+                # Classify using the evaluation's capability when available,
+                # matching the same classification used for exceptions raised
+                # from prepare_execute_evaluation. UNKNOWN/PROBE_ERROR/None
+                # fall through to the generic admission-denied body.
+                capability = getattr(prepared.evaluation, "capability", None)
+                availability = (
+                    getattr(capability, "availability", None)
+                    if capability is not None
+                    else None
+                )
+                if availability is RuntimeAvailability.NOT_FOUND:
+                    err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                    self._send_json(
+                        403, _admission_denied_body(prepared.admission, error_code=err_code)
+                    )
+                    return None
+                if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                    err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                    self._send_json(
+                        403, _admission_denied_body(prepared.admission, error_code=err_code)
+                    )
+                    return None
+                self._send_json(
+                    403, _admission_denied_body(prepared.admission)
+                )
+                return None
+            return prepared
 
         def _handle_run(self) -> None:
             """Validate ``POST /v1/run`` and execute it under the global lock.
@@ -1171,7 +1502,8 @@ def _make_handler(
             media_type = content_type.split(";")[0].strip().lower()
             if media_type != "application/json":
                 self._send_json(
-                    400, {"error": "Content-Type must be application/json"}
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "Content-Type must be application/json"),
                 )
                 return
             payload = self._read_json_body()
@@ -1180,16 +1512,19 @@ def _make_handler(
             try:
                 request = parse_run_request(payload)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             if not run_lock.acquire(blocking=False):
                 self._send_json(
-                    409, {"error": "another execution is already running"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "another execution is already running"),
                 )
                 return
             try:
-                admission = self._admit_or_respond(request.model_id, request)
-                if admission is None:
+                prepared = self._prepare_run_or_respond(request)
+                if prepared is None:
                     return
                 try:
                     result = execute_model(
@@ -1198,8 +1533,10 @@ def _make_handler(
                         quantization=request.quantization,
                         filename=request.filename,
                         timeout_seconds=request.timeout,
-                        admission=admission,
-                        dependencies=compose_execute_model_dependencies(),
+                        max_tokens=request.max_tokens,
+                        backend_preference=request.backend,
+                        prepared_evaluation=prepared,
+                        dependencies=prepared.dependencies,
                     )
                 except ExecuteAdmissionDeniedError as error:
                     # Defence in depth: the gate inside ``execute_model``
@@ -1207,12 +1544,15 @@ def _make_handler(
                     # while the pre-check above runs, and kept deliberately: a
                     # rejection must never be reported as anything else.
                     self.log_error("admission denied at execution: %r", error)
-                    self._send_json(403, _admission_denied_body(admission))
+                    self._send_json(403, _admission_denied_body(prepared.admission))
                     return
                 except ExecutePreparationError as error:
                     # 422 keeps its ratified meaning and its ``{"error"}``
                     # shape; the optional ``warnings`` are additive.
-                    body: dict[str, object] = {"error": error.message}
+                    body: dict[str, object] = {
+                        "error": error.message,
+                        "error_code": ERROR_CODE_EXECUTION_PREPARATION_FAILED,
+                    }
                     if error.warnings:
                         body["warnings"] = list(error.warnings)
                     self._send_json(422, body)
@@ -1226,14 +1566,18 @@ def _make_handler(
                         if result.error is not None
                         else "execution failed"
                     )
-                    self._send_json(503, {"error": detail})
+                    self._send_json(
+                        503, _error_body(ERROR_CODE_EXECUTION_FAILED, detail)
+                    )
                     return
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
                 return
@@ -1258,7 +1602,8 @@ def _make_handler(
             media_type = content_type.split(";")[0].strip().lower()
             if media_type != "application/json":
                 self._send_json(
-                    400, {"error": "Content-Type must be application/json"}
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "Content-Type must be application/json"),
                 )
                 return
             payload = self._read_json_body()
@@ -1267,18 +1612,22 @@ def _make_handler(
             try:
                 request = parse_chat_session_request(payload)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             if sessions.is_closing():
                 # Block 3.3: a create request that arrives after shutdown has
                 # started is answered deterministically instead of launching a
                 # session that would race the registry drain.
                 self._send_json(
-                    503, {"error": "server is shutting down"})
+                    503, _error_body(ERROR_CODE_EXECUTION_FAILED, "server is shutting down")
+                )
                 return
             if sessions.is_full():
                 self._send_json(
-                    409, {"error": "maximum chat sessions reached"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "maximum chat sessions reached"),
                 )
                 return
             # B9.51 section 5.4: session open takes the SAME lock as /v1/run,
@@ -1289,34 +1638,205 @@ def _make_handler(
             # separate turn_lock.
             if not run_lock.acquire(blocking=False):
                 self._send_json(
-                    409, {"error": "another execution is already running"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "another execution is already running"),
                 )
                 return
             try:
-                admission = self._admit_or_respond(request.model_id, request)
-                if admission is None:
+                try:
+                    resolved = ModelArtifactResolver(
+                        store, models=catalog
+                    ).resolve(
+                        request.model_id,
+                        quantization=request.quantization,
+                        filename=request.filename,
+                    )
+                except ModelArtifactResolutionError as error:
+                    message = str(error)
+                    status = (
+                        404
+                        if message.startswith("Model not found in the local catalog:")
+                        else 422
+                    )
+                    if message.startswith("Model not found in the local catalog:"):
+                        err_code = ERROR_CODE_MODEL_NOT_FOUND
+                    else:
+                        err_code = ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE
+                    self._send_json(
+                        status, _error_body(err_code, message)
+                    )
                     return
+
+                artifact_format = (resolved.artifact.format or "").strip().lower()
+                artifact_backend = getattr(resolved.artifact, "backend", None)
+                is_gguf = artifact_backend == "gguf" or (
+                    artifact_backend is None and artifact_format == "gguf"
+                )
+                prepared = None
+                if is_gguf:
+                    dependencies = compose_execute_model_dependencies(
+                        model_store=store
+                    )
+                    if chat_dependencies is not None:
+                        overrides: dict[str, Any] = {}
+                        if chat_dependencies.models is not None:
+                            overrides["models"] = chat_dependencies.models
+                        if chat_dependencies.capability is not None:
+                            capability = chat_dependencies.capability
+                            overrides["capability_provider"] = lambda: capability
+                        dependencies = replace(dependencies, **overrides)
+                    try:
+                        prepared = prepare_execute_evaluation(
+                            request.model_id,
+                            quantization=request.quantization,
+                            filename=request.filename,
+                            backend_preference=(
+                                "CPU" if request.device == "CPU" else None
+                            ),
+                            dependencies=dependencies,
+                            resolved_model_artifact=resolved,
+                        )
+                    except ExecutionDestinationError as error:
+                        status = (
+                            404
+                            if error.code
+                            == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value
+                            else 422
+                        )
+                        if error.code == ExecutionDestinationErrorCode.MODEL_NOT_FOUND.value:
+                            err_code = ERROR_CODE_MODEL_NOT_FOUND
+                        else:
+                            err_code = ERROR_CODE_EXECUTION_DESTINATION_UNAVAILABLE
+                        self._send_json(
+                            status, _error_body(err_code, error.message)
+                        )
+                        return
+                    except ExecuteAdmissionDeniedError as error:
+                        # Structured classification of the admission denial
+                        # using the capability carried by the exception.
+                        capability = getattr(error, "capability", None)
+                        availability = (
+                            getattr(capability, "availability", None)
+                            if capability is not None
+                            else None
+                        )
+                        if availability is RuntimeAvailability.NOT_FOUND:
+                            err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                            admission = getattr(error, "admission", None)
+                            self._send_json(
+                                403, _admission_denied_body(admission, error_code=err_code)
+                            )
+                            return None
+                        if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                            err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                            admission = getattr(error, "admission", None)
+                            self._send_json(
+                                403, _admission_denied_body(admission, error_code=err_code)
+                            )
+                            return None
+                        self._send_json(
+                            422,
+                            _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                        )
+                        return None
+                    except ExecutePreparationError as error:
+                        self._send_json(
+                            422,
+                            _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, error.message),
+                        )
+                        return
+                    except Exception as error:
+                        self.log_error(
+                            "chat compatibility evaluation failed for %s: %r",
+                            request.model_id,
+                            error,
+                        )
+                        self._send_json(500, _evaluation_failed_body())
+                        return
+                    evaluation = prepared.evaluation
+                    if (
+                        getattr(evaluation, "status", "") == "blocked"
+                        and str(
+                            getattr(evaluation, "blocking_outcome", "") or ""
+                        ).startswith(_MODEL_NOT_FOUND_PREFIX)
+                    ):
+                        self._send_json(
+                            404,
+                            _error_body(ERROR_CODE_MODEL_NOT_FOUND, evaluation.blocking_outcome),
+                        )
+                        return
+                    try:
+                        _check_admission(prepared.admission)
+                    except ExecuteAdmissionDeniedError as error:
+                        # Classify using the evaluation's capability when
+                        # available, matching the same classification used for
+                        # exceptions raised from prepare_execute_evaluation.
+                        capability = getattr(prepared.evaluation, "capability", None)
+                        availability = (
+                            getattr(capability, "availability", None)
+                            if capability is not None
+                            else None
+                        )
+                        if availability is RuntimeAvailability.NOT_FOUND:
+                            err_code = ERROR_CODE_RUNTIME_NOT_FOUND
+                            self._send_json(
+                                403, _admission_denied_body(prepared.admission, error_code=err_code)
+                            )
+                            return None
+                        if availability is RuntimeAvailability.FOUND_UNUSABLE:
+                            err_code = ERROR_CODE_RUNTIME_UNUSABLE
+                            self._send_json(
+                                403, _admission_denied_body(prepared.admission, error_code=err_code)
+                            )
+                            return None
+                        self._send_json(
+                            403, _admission_denied_body(prepared.admission)
+                        )
+                        return None
+                else:
+                    # Preserve the experimental OpenVINO admission and launch
+                    # flow. Its runtime preparation is intentionally separate.
+                    admission = self._admit_or_respond(request.model_id, request)
+                    if admission is None:
+                        return
                 try:
                     opened = open_chat_session(
                         request.model_id,
                         quantization=request.quantization,
                         filename=request.filename,
                         dependencies=chat_dependencies,
-                        # B9.78: forward the admission this handler already
-                        # minted and checked. No second evaluation, no second
-                        # to_admission, no second capability detection.
-                        admission=admission,
+                        admission=(None if prepared is not None else admission),
                         device=request.device,
+                        prepared_evaluation=prepared,
+                        resolved_model_artifact=(resolved if prepared is None else None),
                     )
                 except ModelNotFoundError as error:
-                    self._send_json(404, {"error": str(error)})
+                    self._send_json(
+                        404, _error_body(ERROR_CODE_MODEL_NOT_FOUND, str(error))
+                    )
+                    return
+                except ExecuteAdmissionDeniedError:
+                    if prepared is not None:
+                        self._send_json(
+                            403, _admission_denied_body(prepared.admission)
+                        )
+                    else:
+                        self._send_json(
+                            403,
+                            _error_body(ERROR_CODE_ADMISSION_NOT_EVALUATED, "execution denied"),
+                        )
                     return
                 except RunPreparationFailedError as error:
-                    self._send_json(422, {"error": str(error)})
+                    self._send_json(
+                        422,
+                        _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, str(error)),
+                    )
                     return
                 except ChatLaunchFailedError as error:
                     self.log_error("chat session launch failed: %r", error)
-                    self._send_json(503, {"error": "chat runtime failed to start"})
+                    self._send_json(
+                        503, _error_body(ERROR_CODE_EXECUTION_FAILED, "chat runtime failed to start")
+                    )
                     return
                 except (BrokenPipeError, ConnectionResetError):
                     return
@@ -1326,7 +1846,7 @@ def _make_handler(
                     )
                     try:
                         self._send_json(
-                            500, {"error": "internal server error"}
+                            500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
                         )
                     except OSError:
                         pass
@@ -1347,7 +1867,10 @@ def _make_handler(
                     opened.session.close()
                 except Exception:
                     pass
-                self._send_json(409, {"error": "maximum chat sessions reached"})
+                self._send_json(
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "maximum chat sessions reached"),
+                )
                 return
             except _ChatRegistryClosing:
                 # Block 3.3: shutdown drained the registry between the launch
@@ -1360,7 +1883,9 @@ def _make_handler(
                     pass
                 self.log_error(
                     "chat session creation raced shutdown; session discarded")
-                self._send_json(503, {"error": "server is shutting down"})
+                self._send_json(
+                    503, _error_body(ERROR_CODE_EXECUTION_FAILED, "server is shutting down")
+                )
                 return
             dto = ChatSessionResponseDTO(
                 session_id=session_id,
@@ -1397,16 +1922,22 @@ def _make_handler(
             try:
                 session_id = parse_session_id(raw_id)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             try:
                 entry = sessions.claim_for_removal(session_id)
             except _ChatSessionNotFound:
-                self._send_json(404, {"error": "chat session not found"})
+                self._send_json(
+                    404,
+                    _error_body(ERROR_CODE_CHAT_SESSION_NOT_FOUND, "chat session not found"),
+                )
                 return
             except _ChatSessionBusy:
                 self._send_json(
-                    409, {"error": "chat session is already processing a turn"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "chat session is already processing a turn"),
                 )
                 return
             try:
@@ -1414,7 +1945,9 @@ def _make_handler(
                     entry.session.close()
                 except Exception as error:
                     self.log_error("chat session close failed: %r", error)
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                     return
             finally:
                 # Always release the slot: no lock may survive the request.
@@ -1435,13 +1968,16 @@ def _make_handler(
             try:
                 session_id = parse_session_id(raw_id)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             content_type = self.headers.get("Content-Type", "")
             media_type = content_type.split(";")[0].strip().lower()
             if media_type != "application/json":
                 self._send_json(
-                    400, {"error": "Content-Type must be application/json"}
+                    400,
+                    _error_body(ERROR_CODE_REQUEST_INVALID, "Content-Type must be application/json"),
                 )
                 return
             payload = self._read_json_body()
@@ -1450,16 +1986,22 @@ def _make_handler(
             try:
                 request = parse_chat_turn_request(payload)
             except ValueError as error:
-                self._send_json(400, {"error": str(error)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
+                )
                 return
             try:
                 entry = sessions.begin_turn(session_id)
             except _ChatSessionNotFound:
-                self._send_json(404, {"error": "chat session not found"})
+                self._send_json(
+                    404,
+                    _error_body(ERROR_CODE_CHAT_SESSION_NOT_FOUND, "chat session not found"),
+                )
                 return
             except _ChatSessionBusy:
                 self._send_json(
-                    409, {"error": "chat session is already processing a turn"}
+                    409,
+                    _error_body(ERROR_CODE_LOCK_BUSY, "chat session is already processing a turn"),
                 )
                 return
             try:
@@ -1476,17 +2018,20 @@ def _make_handler(
                     # exception text itself is never echoed to the client.
                     if getattr(entry.session.state, "value", None) == "failed":
                         self._send_json(
-                            409, {"error": "chat session has failed"})
+                            409, _error_body(ERROR_CODE_LOCK_BUSY, "chat session has failed")
+                        )
                     else:
                         self._send_json(
-                            409, {"error": "chat session is closed"})
+                            409, _error_body(ERROR_CODE_LOCK_BUSY, "chat session is closed")
+                        )
                     return
                 except ChatSessionError as error:
                     # Includes ChatProcessError: the runtime died or the turn
                     # timed out. Details stay in the server log.
                     self.log_error("chat turn failed: %r", error)
                     self._send_json(
-                        503, {"error": "chat runtime failed to generate a response"}
+                        503,
+                        _error_body(ERROR_CODE_EXECUTION_FAILED, "chat runtime failed to generate a response"),
                     )
                     return
                 except (BrokenPipeError, ConnectionResetError):
@@ -1501,7 +2046,9 @@ def _make_handler(
                         "internal error handling %s: %r", self.path, error
                     )
                     try:
-                        self._send_json(500, {"error": "internal server error"})
+                        self._send_json(
+                            500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                        )
                     except OSError:
                         pass
                     return
@@ -1543,7 +2090,9 @@ def _make_handler(
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
 
@@ -1557,23 +2106,33 @@ def _make_handler(
             if body is None:
                 return
             if not isinstance(body, dict):
-                self._send_json(400, {"error": "request body must be an object"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "request body must be an object")
+                )
                 return
             model_id = body.get("model_id")
             prompt = body.get("prompt")
             device = body.get("device", "CPU")
             max_tokens = body.get("max_tokens", 512)
             if not isinstance(model_id, str) or not model_id.strip():
-                self._send_json(400, {"error": "model_id is required"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "model_id is required")
+                )
                 return
             if not isinstance(prompt, str) or not prompt.strip():
-                self._send_json(400, {"error": "prompt is required"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "prompt is required")
+                )
                 return
             if device not in ("CPU", "GPU"):
-                self._send_json(400, {"error": "device must be CPU or GPU"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "device must be CPU or GPU")
+                )
                 return
             if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0 or max_tokens > 2048:
-                self._send_json(400, {"error": "max_tokens must be a positive integer <= 2048"})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, "max_tokens must be a positive integer <= 2048")
+                )
                 return
             manifest_path = None
             root = getattr(store, "root", None)
@@ -1588,7 +2147,9 @@ def _make_handler(
                         manifest_path = mp
                         break
             if manifest_path is None:
-                self._send_json(404, {"error": "model not found"})
+                self._send_json(
+                    404, _error_body(ERROR_CODE_MODEL_NOT_FOUND, "model not found")
+                )
                 return
             service = self.server._openvino_service
             if service is None:
@@ -1600,19 +2161,29 @@ def _make_handler(
             try:
                 result = service.generate(manifest_path, prompt, device=device, max_new_tokens=max_tokens)
             except MissingDependencyError as exc:
-                self._send_json(503, {"error": str(exc)})
+                self._send_json(
+                    503, _error_body(ERROR_CODE_EXECUTION_FAILED, str(exc))
+                )
                 return
             except InvalidArtifactError as exc:
-                self._send_json(422, {"error": str(exc)})
+                self._send_json(
+                    422, _error_body(ERROR_CODE_EXECUTION_PREPARATION_FAILED, str(exc))
+                )
                 return
             except PipelineInitError as exc:
-                self._send_json(500, {"error": str(exc)})
+                self._send_json(
+                    500, _error_body(ERROR_CODE_INTERNAL_ERROR, str(exc))
+                )
                 return
             except GenerationError as exc:
-                self._send_json(500, {"error": str(exc)})
+                self._send_json(
+                    500, _error_body(ERROR_CODE_INTERNAL_ERROR, str(exc))
+                )
                 return
             except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(
+                    400, _error_body(ERROR_CODE_REQUEST_INVALID, str(exc))
+                )
                 return
             self._send_json(200, {
                 "text": result.text,
@@ -1628,7 +2199,9 @@ def _make_handler(
 
         def _method_not_allowed(self) -> None:
             self._send_json(
-                405, {"error": "method not allowed"}, allow="GET, POST"
+                405,
+                _error_body(ERROR_CODE_REQUEST_INVALID, "method not allowed"),
+                allow="GET, POST",
             )
 
         def do_DELETE(self) -> None:  # noqa: N802 (http.server naming)
@@ -1637,7 +2210,9 @@ def _make_handler(
                 if path.startswith("/v1/chat/sessions/"):
                     remainder = path[len("/v1/chat/sessions/"):]
                     if not remainder or "/" in remainder:
-                        self._send_json(404, {"error": "not found"})
+                        self._send_json(
+                            404, _error_body(ERROR_CODE_ROUTE_NOT_FOUND, "not found")
+                        )
                         return
                     self._handle_chat_delete(remainder)
                     return
@@ -1647,7 +2222,9 @@ def _make_handler(
             except Exception as error:  # never leak details to the client
                 self.log_error("internal error handling %s: %r", self.path, error)
                 try:
-                    self._send_json(500, {"error": "internal server error"})
+                    self._send_json(
+                        500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
+                    )
                 except OSError:
                     pass
 
