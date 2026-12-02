@@ -132,6 +132,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from . import _generation_diagnostics as generation_diagnostics
 from .chat import (
     ChatContextLimitError, ChatSessionClosedError, ChatSessionConfigError, ChatSessionError,
     ChatTokenLimitError, ChatTurn, ChatTurnInterrupted, ObservedLlamaServerChatSession,
@@ -1809,9 +1810,8 @@ def _make_handler(
                     diagnostics = {"report": lambda message: self.log_message("%s", message)} if vulkan else {}
                     try:
                         receipt, details = scope.enter_context(observer.observe(target, **diagnostics))
-                    except (RuntimeObservationError, OSError) as error:
-                        if vulkan is not None:
-                            self.log_error("Observed Vulkan load rejected: %s", error)
+                    except (RuntimeObservationError, OSError):
+                        generation_diagnostics.failure("verification", "verification_failed")
                         raise
                     self.log_message(
                         "Observed llama-server pid=%d ready=%.3fs health=%s content_id=%s",
@@ -1941,11 +1941,10 @@ def _make_handler(
                 )
                 return None
             except Exception as error:
-                self.log_error(
-                    "compatibility evaluation failed for %s: %r",
-                    request.model_id,
-                    error,
-                )
+                if observer is not None:
+                    generation_diagnostics.failure("verification", "internal_error")
+                else:
+                    self.log_error("compatibility evaluation failed for %s: %r", request.model_id, error)
                 self._send_json(500, _evaluation_failed_body())
                 return None
 
@@ -2036,8 +2035,11 @@ def _make_handler(
                     _error_body(ERROR_CODE_LOCK_BUSY, "another execution is already running"),
                 )
                 return
+            observed = server_load_observer is not None and (
+                observed_content_id is None or request.content_id == observed_content_id
+            )
             try:
-                with ExitStack() as scope:
+                with generation_diagnostics.attempt("run" if observed else None), ExitStack() as scope:
                     prepared = (
                         self._prepare_run_or_respond(request, scope)
                         if server_load_observer is not None
@@ -2062,12 +2064,15 @@ def _make_handler(
                         # refused (B9.51 section 5.2 maps this to 403). Unreachable
                         # while the pre-check above runs, and kept deliberately: a
                         # rejection must never be reported as anything else.
-                        self.log_error("admission denied at execution: %r", error)
+                        if not observed:
+                            self.log_error("admission denied at execution: %r", error)
                         self._send_json(403, _admission_denied_body(prepared.admission))
                         return
                     except ExecutePreparationError as error:
                         # 422 keeps its ratified meaning and its ``{"error"}``
                         # shape; the optional ``warnings`` are additive.
+                        if isinstance(error.__cause__, (RuntimeObservationError, OSError)):
+                            generation_diagnostics.failure("verification", "verification_failed")
                         body: dict[str, object] = {
                             "error": error.message,
                             "error_code": ERROR_CODE_EXECUTION_PREPARATION_FAILED,
@@ -2076,7 +2081,11 @@ def _make_handler(
                             body["warnings"] = list(error.warnings)
                         self._send_json(422, body)
                         return
+                    except Exception:
+                        generation_diagnostics.failure("generation", "internal_error")
+                        raise
                     if not result.success:
+                        generation_diagnostics.failure("generation", "internal_error")
                         # The use case reports a failed run as a result, not an
                         # exception; the legacy 503 for "the runtime could not
                         # complete this run" is preserved verbatim.
@@ -2092,7 +2101,8 @@ def _make_handler(
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as error:  # never leak details to the client
-                self.log_error("internal error handling %s: %r", self.path, error)
+                if not observed:
+                    self.log_error("internal error handling %s: %r", self.path, error)
                 try:
                     self._send_json(
                         500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
@@ -2244,6 +2254,7 @@ def _make_handler(
                     authorize, release, pid, context_tokens=context_tokens,
                     initial_turns=request.initial_turns or (),
                     context_size=context_tokens if request.context_size is not None else None,
+                    generation_timeout_seconds=observer.chat_generation_timeout_seconds,
                 )
             except ModelArtifactResolutionError as error:
                 scope.close()
@@ -2875,7 +2886,8 @@ def _make_handler(
                     _error_body(ERROR_CODE_LOCK_BUSY, "chat session is already processing a turn"),
                 )
                 return
-            try:
+            observed = entry.mode == _OBSERVED_CHAT_MODE
+            with generation_diagnostics.attempt("chat" if observed else None):
                 try:
                     if entry.mode == _OBSERVED_CHAT_MODE:
                         turn = entry.session.send(
@@ -2906,6 +2918,7 @@ def _make_handler(
                     ))
                     return
                 except ChatTurnInterrupted as error:
+                    generation_diagnostics.event("generation", "interrupted", "cancelled")
                     self._send_json(409, _error_body("CHAT_TURN_INTERRUPTED", str(error)))
                     return
                 except ChatTokenLimitError as error:
@@ -2930,6 +2943,7 @@ def _make_handler(
                         )
                     return
                 except ChatContextLimitError as error:
+                    generation_diagnostics.reject_context()
                     self._send_json(422, _error_body("CHAT_CONTEXT_EXCEEDED", str(error)))
                     return
                 except ExecuteAdmissionDeniedError as error:
@@ -2945,13 +2959,13 @@ def _make_handler(
                     ))
                     return
                 except (ExecutePreparationError, AdmissionDeniedError, ModelArtifactResolutionError) as error:
-                    self.log_error("Observed GGUF turn authorization failed: %r", error)
+                    if not observed:
+                        self.log_error("Observed GGUF turn authorization failed: %r", error)
                     self._send_json(403, _error_body("CHAT_OBSERVED_AUTHORIZATION_FAILED", "Observed GGUF turn is no longer authorized"))
                     return
                 except (ChatSessionError, RuntimeObservationError, OSError, ValueError, http.client.HTTPException) as error:
-                    # Includes ChatProcessError: the runtime died or the turn
-                    # timed out. Details stay in the server log.
-                    self.log_error("chat turn failed: %r", error)
+                    if not observed:
+                        self.log_error("chat turn failed: %r", error)
                     self._send_json(
                         503,
                         _error_body(ERROR_CODE_EXECUTION_FAILED, "chat runtime failed to generate a response"),
@@ -2965,9 +2979,10 @@ def _make_handler(
                         "client disconnected during chat turn %s", session_id)
                     return
                 except Exception as error:  # never leak details to the client
-                    self.log_error(
-                        "internal error handling %s: %r", self.path, error
-                    )
+                    if observed:
+                        generation_diagnostics.failure("generation", "internal_error")
+                    else:
+                        self.log_error("internal error handling %s: %r", self.path, error)
                     try:
                         self._send_json(
                             500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
@@ -2975,9 +2990,9 @@ def _make_handler(
                     except OSError:
                         pass
                     return
-            finally:
-                # Released on success, on failure and on client disconnect.
-                sessions.end_turn(entry)
+                finally:
+                    # Released on success, on failure and on client disconnect.
+                    sessions.end_turn(entry)
             dto = ChatTurnResponseDTO(
                 session_id=session_id,
                 response=turn.assistant,
@@ -3336,13 +3351,15 @@ class _APIServer(ThreadingHTTPServer):
         chat_registry: _ChatSessionRegistry | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
-        self._chat_registry = chat_registry
+        # TCPServer calls server_close if socket binding or activation fails.
+        self._chat_registry: _ChatSessionRegistry | None = None
         #: Shared OpenVINO inference service, created lazily on first request.
         #: Reusing a single instance allows the LLMPipeline cache to survive
         #: across HTTP requests, avoiding repeated (~5s) model initializations.
         self._openvino_service: Any = None
+        super().__init__(*args, **kwargs)
         self._openvino_lock = threading.Lock()
+        self._chat_registry = chat_registry
 
     def server_close(self) -> None:
         # Stop accepting chat work and release blocked turns before the

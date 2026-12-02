@@ -179,7 +179,8 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
             "cpu", "none", None,
         )
 
-    def vulkan_observer(self, *, device="Vulkan0", bdf="0000:03:00.0", plugin_sha=None, version=None, chat_context_max=observation.OBSERVED_CHAT_OPERATIONAL_MAX):
+    def vulkan_observer(self, *, device="Vulkan0", bdf="0000:03:00.0", plugin_sha=None, version=None,
+                        chat_context_max=observation.OBSERVED_CHAT_OPERATIONAL_MAX, **options):
         plugin = self.executable.with_name("libggml-vulkan.so")
         plugin.write_bytes(b"vulkan plugin fixture")
         icd = self.executable.with_name("intel_icd.json")
@@ -215,7 +216,7 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
             observation.LlamaServerLoadObserver, "_verify_vulkan_process",
         ))
         self.enterContext(mock.patch.object(observation, "_vulkan_render_fds", return_value=()))
-        return self.observer(chat_context_max=chat_context_max, vulkan_target=observation.ServerVulkanTarget(
+        return self.observer(chat_context_max=chat_context_max, **options, vulkan_target=observation.ServerVulkanTarget(
             device, bdf, icd, plugin_sha or hashlib.sha256(plugin.read_bytes()).hexdigest(),
         ))
 
@@ -625,7 +626,10 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
             validate_admission_content_binding(outcome.admission, artifact)
         self.assert_stopped()
 
-    def run_http_fixture(self, runtime_response, *, template=None, server=None, backend="CPU"):
+    def run_http_fixture(
+        self, runtime_response, *, template=None, server=None, backend="CPU",
+        prompt="Responde únicamente con la palabra: listo", expected_replies=1,
+    ):
         label = "demo"
         if template is not None:
             template_key = b"tokenizer.chat_template"
@@ -649,13 +653,21 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         handler.path = "/v1/run"
         handler._read_json_body = mock.Mock(return_value={
             "model_id": label, "content_id": self.content_id, "backend": backend,
-            "prompt": "Responde únicamente con la palabra: listo", "max_tokens": 16,
+            "prompt": prompt, "max_tokens": 16, "timeout": 45,
         })
         handler.log_message = mock.Mock()
         handler.log_error = mock.Mock()
+        handler.send_response = mock.Mock()
+        handler.send_header = mock.Mock()
+        handler.end_headers = mock.Mock()
+        handler.wfile = io.BytesIO()
+        send_json = handler._send_json
+        self.run_handler = handler
+
         def check_reply(status, body):
             if status == 200:
                 self.assert_stopped()
+            send_json(status, body)
 
         handler._send_json = mock.Mock(side_effect=check_reply)
         self.http.return_value.getresponse.side_effect = (
@@ -671,11 +683,11 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         ):
             handler._handle_run()
         self.popen.assert_called_once()
-        handler._send_json.assert_called_once()
+        self.assertEqual(handler._send_json.call_count, expected_replies)
         self.assert_stopped()
         posts = [call for call in self.http.return_value.request.call_args_list if call.args[0] == "POST"]
         self.assertEqual(len(posts), 1)
-        return handler._send_json.call_args.args, posts[0]
+        return handler._send_json.call_args_list[0].args, posts[0]
 
     def test_different_local_gguf_uses_passive_evaluation_and_is_denied(self):
         label = "different"
@@ -770,6 +782,17 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         (status, body), _ = self.run_http_fixture(response, template="template")
         self.assertEqual(status, 503, body)
 
+    def test_observed_run_transport_message_is_sanitized(self):
+        marker = "SYNTHETIC_TRANSPORT_DETAIL"
+        (status, body), _ = self.run_http_fixture(
+            ConnectionResetError(marker), template="template",
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error_code"], "EXECUTION_FAILED")
+        self.assertEqual(body["error"], "Observed llama-server transport or response protocol failed")
+        self.assertNotIn(marker.encode(), self.run_handler.wfile.getvalue())
+        self.assertEqual(json.loads(self.run_handler.wfile.getvalue()), body)
+
     def test_expired_receipt_and_foreign_listener_prevent_generation(self):
         server = self.observer()
         target = self.target(server)
@@ -805,6 +828,7 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
     def persistent_fixture(
         self, *, template=True, pinned=True, vulkan=False, slot_context=None,
         chat_context_max=observation.OBSERVED_CHAT_OPERATIONAL_MAX, model_context=None, verified_runtime=False,
+        chat_generation_timeout_seconds=observation.OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
     ):
         if template:
             key, value = b"tokenizer.chat_template", b"template"
@@ -833,7 +857,9 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
                 if args[-1] == "--version" else default_probe(args)
             )
         factory = self.vulkan_observer if vulkan else self.observer
-        server = factory(chat_context_max=chat_context_max)
+        server = factory(
+            chat_context_max=chat_context_max, chat_generation_timeout_seconds=chat_generation_timeout_seconds,
+        )
         if vulkan:
             self.cpu_log = self.vulkan_logs
         if slot_context is not None:
@@ -1681,8 +1707,8 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         self.assert_stopped()
         self.assertFalse(any(c.args[0] == "POST" for c in self.http.return_value.request.call_args_list))
 
-    def cancellable_http_fixture(self, *, vulkan=False, restore=False):
-        handler, registry, server = self.persistent_fixture(vulkan=vulkan)
+    def cancellable_http_fixture(self, *, vulkan=False, restore=False, **options):
+        handler, registry, server = self.persistent_fixture(vulkan=vulkan, **options)
         if restore:
             handler._read_json_body.return_value["initial_history"] = [
                 {"role": "user", "content": "previo"}, {"role": "assistant", "content": "respuesta"},

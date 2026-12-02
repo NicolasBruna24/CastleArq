@@ -40,12 +40,13 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace as dataclass_replace
 from math import isclose, isfinite
 from pathlib import Path
 from typing import Callable
 
+from . import _generation_diagnostics as generation_diagnostics
 from .gguf_reader import GGUFReadError, has_chat_template, read_context_length
 from .runtime_artifact_evidence import (
     ArtifactObservation,
@@ -74,6 +75,18 @@ _GGUF_OBSERVATION_ISSUER = object()
 _GGUF_OBSERVATION_MAX_AGE = DEFAULT_OBSERVATION_TIMEOUT_SECONDS
 # Reserve time for strict evaluation, token counting and a bounded chat turn.
 _GGUF_CHAT_MIN_LIFETIME = 60.0
+OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS = 45
+_OBSERVED_CHAT_MAX_GENERATION_TIMEOUT_SECONDS = 75
+_GGUF_CHAT_EXTENDED_RESERVE_SECONDS = 20
+_GGUF_CHAT_POST_VERIFICATION_SECONDS = 5
+
+
+def validate_observed_chat_generation_timeout(value: int) -> int:
+    if type(value) is not int or not (
+        OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS <= value <= _OBSERVED_CHAT_MAX_GENERATION_TIMEOUT_SECONDS
+    ):
+        raise ValueError("Observed chat generation timeout must be an integer from 45 to 75 seconds")
+    return value
 
 #: llama.cpp log signatures that witness an artifact load. They are
 #: deliberately conservative: ``POSITIVE`` requires one of these *and* a zero
@@ -99,6 +112,9 @@ _REJECTION_MARKERS: tuple[str, ...] = (
 )
 
 RunProcess = Callable[..., subprocess.CompletedProcess]
+
+
+_RUN_PROTOCOL_FAILURE = "Observed llama-server transport or response protocol failed"
 
 
 class RuntimeObservationError(RuntimeError):
@@ -210,12 +226,15 @@ class VerifiedGGUFLoad:
         object.__setattr__(self, "_complete", _complete)
         object.__setattr__(self, "_refresh_chat", _refresh_chat)
 
-    def evidence_for(self, target: GGUFLoadTarget) -> RuntimeArtifactEvidence:
-        if getattr(self, "_issuer", None) is not _GGUF_OBSERVATION_ISSUER:
-            raise RuntimeObservationError("GGUF observation has no trusted issuer")
+    def _require_fresh(self) -> None:
         age = time.monotonic() - self.observed_at
         if self._process_id != os.getpid() or not 0 <= age <= _GGUF_OBSERVATION_MAX_AGE:
             raise RuntimeObservationError("GGUF observation has expired or belongs to another process")
+
+    def evidence_for(self, target: GGUFLoadTarget) -> RuntimeArtifactEvidence:
+        if getattr(self, "_issuer", None) is not _GGUF_OBSERVATION_ISSUER:
+            raise RuntimeObservationError("GGUF observation has no trusted issuer")
+        self._require_fresh()
         if self._still_active is not None and not self._still_active():
             raise RuntimeObservationError("GGUF server observation scope is closed")
         if self.target != target:
@@ -274,15 +293,56 @@ class VerifiedGGUFLoad:
         self._complete(self, messages, None, 5.0)
 
 
-def observed_chat_output(payload: dict[str, object]) -> tuple[object, object]:
+def _observed_chat_choice(payload: dict[str, object]) -> dict[str, object]:
     choices = payload.get("choices")
     choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
-    message = choice.get("message") if isinstance(choice, dict) else None
+    return choice if isinstance(choice, dict) else {}
+
+
+def observed_chat_output(payload: dict[str, object]) -> tuple[object, object]:
+    message = _observed_chat_choice(payload).get("message")
     usage = payload.get("usage")
     return (
         message.get("content") if isinstance(message, dict) else None,
         usage.get("completion_tokens") if isinstance(usage, dict) else None,
     )
+
+
+def _record_observed_output(
+    payload: dict[str, object], output: object, count: object, limit: int, *,
+    use_chat: bool, accepted: bool, timeout_seconds: int | None = None,
+) -> None:
+    with suppress(Exception):
+        if not generation_diagnostics.active():
+            return
+        choice = _observed_chat_choice(payload) if use_chat else payload
+        message = choice.get("message") if use_chat else payload
+        visible = isinstance(output, str) and bool(output.strip())
+        reasoning = message.get("reasoning_content") if isinstance(message, dict) else None
+        count_valid = type(count) is int and 1 <= count <= limit
+        fields = {
+            "max_tokens": limit, "token_count": count if count_valid else None,
+            "finish_reason": choice.get("finish_reason"),
+            "visible_text_present": visible,
+            "reasoning_present": isinstance(reasoning, str) and bool(reasoning.strip()),
+            "timeout_seconds": timeout_seconds,
+        }
+        if not isinstance(message, dict):
+            reason = "response_shape_invalid"
+        elif not visible:
+            reason = "visible_text_missing"
+        elif count is None:
+            reason = "token_count_missing"
+        elif type(count) is not int or count < 1:
+            reason = "token_count_invalid"
+        elif count > limit:
+            reason = "token_count_over_budget"
+        else:
+            reason = None
+        if accepted:
+            generation_diagnostics.event("response", "accepted" if reason is None else "tolerated", reason, **fields)
+        elif reason is not None:
+            generation_diagnostics.failure("response", reason, **fields)
 
 
 def observed_chat_generation_timing(
@@ -637,6 +697,66 @@ def _reported_slot_context(logs: str, maximum: int) -> int | None:
     return context if 0 < context <= maximum else None
 
 
+class _GenerationHTTPDeadline:
+    """Bound one exchange, including buffered reads with intermittent progress."""
+
+    def __init__(self, timeout: float) -> None:
+        self.ends_at = time.monotonic() + timeout
+        self._lock = threading.Lock()
+        self._finished = False
+        self._expired = False
+        self._socket: socket.socket | None = None
+        self._timer: threading.Timer | None = None
+
+    def _remaining(self) -> float:
+        remaining = self.ends_at - time.monotonic()
+        if self._expired or remaining <= 0:
+            raise TimeoutError("Observed chat generation deadline expired")
+        return remaining
+
+    def remaining(self) -> float:
+        with self._lock:
+            return self._remaining()
+
+    def expired(self) -> bool:
+        with self._lock:
+            return not self._finished and (self._expired or time.monotonic() >= self.ends_at)
+
+    def arm(self, connected: socket.socket) -> None:
+        # HTTPResponse can retain the connection after HTTPConnection lets go.
+        owned = self._socket = connected.dup()
+        timer = threading.Timer(self.remaining(), self._interrupt, args=(owned,))
+        timer.daemon = True
+        timer.start()
+        self._timer = timer
+
+    def _interrupt(self, owned: socket.socket) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self._expired = True
+        with suppress(OSError):
+            owned.shutdown(socket.SHUT_RDWR)
+
+    def finish(self) -> None:
+        with self._lock:
+            self._remaining()
+            self._finished = True
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def close(self) -> None:
+        with self._lock:
+            self._finished = True
+        try:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer.join()
+        finally:
+            if self._socket is not None:
+                self._socket.close()
+
+
 class LlamaServerLoadObserver:
     """Observe a hash-pinned server in CPU mode or on one configured Vulkan device."""
 
@@ -649,7 +769,11 @@ class LlamaServerLoadObserver:
         timeout_seconds: float = 55,
         vulkan_target: ServerVulkanTarget | None = None,
         chat_context_max: int = OBSERVED_CHAT_OPERATIONAL_MAX,
+        chat_generation_timeout_seconds: int = OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
     ) -> None:
+        self._chat_generation_timeout_seconds = validate_observed_chat_generation_timeout(
+            chat_generation_timeout_seconds,
+        )
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Invalid llama-server observation port")
         if not isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -705,6 +829,10 @@ class LlamaServerLoadObserver:
                 devices=(self.vulkan_device,), device_enumeration_status=DeviceEnumerationStatus.AVAILABLE,
                 backend_arguments=(("CPU", "none"), ("Vulkan", self.vulkan_device.identifier)),
             )
+
+    @property
+    def chat_generation_timeout_seconds(self) -> int:
+        return self._chat_generation_timeout_seconds
 
     def _configure_vulkan(
         self, config: ServerVulkanTarget, version: str, help_text: str,
@@ -854,9 +982,33 @@ class LlamaServerLoadObserver:
                 with stop_lock:
                     active = False
                     if not stopped:
-                        _stop_server(process)
+                        try:
+                            _stop_server(process)
+                        except BaseException:
+                            generation_diagnostics.cleanup(succeeded=False)
+                            raise
                         stopped = True
+                        generation_diagnostics.cleanup(succeeded=True)
 
+            def process_running() -> bool:
+                code = process.poll()
+                if code is not None:
+                    generation_diagnostics.failure("verification", "runtime_exited", exit_code=code)
+                return code is None
+
+            def report_exit_before_cleanup(phase: str) -> None:
+                try:
+                    if not generation_diagnostics.active() or not stop_lock.acquire(blocking=False):
+                        return
+                    try:
+                        if active:
+                            generation_diagnostics.failure(phase, "runtime_exited", exit_code=process.poll())
+                    finally:
+                        stop_lock.release()
+                except Exception:
+                    pass
+
+            ready = False
             try:
                 details = self._await_load(
                     process, args, log.fileno(), token, started, target, artifact_identity,
@@ -876,12 +1028,11 @@ class LlamaServerLoadObserver:
                 attempted = False
                 child = _PROC_ROOT / str(process.pid)
                 if vulkan and report is not None:
-                    nodes = sorted({str(fd.readlink()) for fd in _vulkan_render_fds(child, target)})
-                    report(f"Vulkan load pid={process.pid} render_nodes={nodes!r} argv={args!r} logs={details.log_lines!r}")
+                    report(f"Vulkan load pid={process.pid}")
 
                 def verify_bound_process() -> None:
                     if (
-                        not active or process.poll() is not None
+                        not active or not process_running()
                         or not _verify_listener(child, self._port, args, self._fingerprint[1])
                         or not _has_mapped_artifact(child, target.artifact_path, artifact_identity)
                     ):
@@ -900,7 +1051,10 @@ class LlamaServerLoadObserver:
                         ) != details.offload:
                             raise RuntimeObservationError("Observed server Vulkan load evidence changed")
                         age = time.monotonic() - current.observed_at
-                        if 0 <= age <= _GGUF_OBSERVATION_MAX_AGE - _GGUF_CHAT_MIN_LIFETIME:
+                        reserve = _GGUF_CHAT_MIN_LIFETIME
+                        if self.chat_generation_timeout_seconds > OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS:
+                            reserve = self.chat_generation_timeout_seconds + _GGUF_CHAT_EXTENDED_RESERVE_SECONDS
+                        if 0 <= age <= _GGUF_OBSERVATION_MAX_AGE - reserve:
                             current.evidence_for(target)
                             return current
                         if age < 0:
@@ -926,24 +1080,63 @@ class LlamaServerLoadObserver:
                                 raise RuntimeObservationError("Observed server already received a generation attempt")
                             attempted = True
 
-                        def verify_server() -> None:
-                            current.evidence_for(target)
-                            verify_bound_process()
+                        def verify_server(*, check_final_age: bool = False) -> None:
+                            try:
+                                current.evidence_for(target)
+                                verify_bound_process()
+                                if check_final_age:
+                                    current._require_fresh()
+                            except (RuntimeObservationError, OSError):
+                                if active:
+                                    generation_diagnostics.failure("verification", "verification_failed")
+                                raise
+
+                        def require_generation_window(ends_at: float, timeout_seconds: float) -> None:
+                            expires_at = current.observed_at + _GGUF_OBSERVATION_MAX_AGE
+                            if expires_at - ends_at < _GGUF_CHAT_POST_VERIFICATION_SECONDS:
+                                generation_diagnostics.failure(
+                                    "verification", "verification_failed", timeout_seconds=timeout_seconds,
+                                    max_tokens=limit,
+                                )
+                                raise RuntimeObservationError("GGUF observation cannot cover the generation deadline")
 
                         def post(
                             endpoint: str, request: dict[str, object], *, request_timeout: float = timeout,
                             generation: bool = True,
                         ) -> dict[str, object]:
                             verify_server()
+                            phase = "generation" if generation else "count"
+                            deadline = None
+                            if (
+                                persistent_chat and generation
+                                and self.chat_generation_timeout_seconds > OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS
+                            ):
+                                request_timeout = self.chat_generation_timeout_seconds
+                                deadline = _GenerationHTTPDeadline(request_timeout)
+                                require_generation_window(deadline.ends_at, request_timeout)
                             conn = http.client.HTTPConnection(_SERVER_HOST, self._port, timeout=request_timeout)
+                            fields = {"timeout_seconds": request_timeout, "max_tokens": limit}
+                            response = None
+                            verifying = False
                             try:
+                                if deadline is not None:
+                                    conn.timeout = deadline.remaining()
                                 conn.connect()
+                                if deadline is not None:
+                                    connected = conn.sock
+                                    deadline.arm(connected)
+                                verifying = True
                                 verify_server()
+                                if deadline is not None:
+                                    require_generation_window(deadline.ends_at, request_timeout)
+                                verifying = False
                                 measure_vulkan = generation and vulkan and report is not None
                                 if measure_vulkan:
                                     report(f"Vulkan generation submission pid={process.pid} endpoint={endpoint}")
                                 counters = _drm_compute_counters(child, target) if measure_vulkan else {}
                                 before = time.monotonic()
+                                if deadline is not None:
+                                    connected.settimeout(deadline.remaining())
                                 conn.request(
                                     "POST", endpoint, body=json.dumps(request),
                                     headers={
@@ -951,13 +1144,29 @@ class LlamaServerLoadObserver:
                                         "Content-Type": "application/json",
                                     },
                                 )
+                                if deadline is not None:
+                                    connected.settimeout(deadline.remaining())
                                 response = conn.getresponse()
+                                if deadline is not None:
+                                    connected.settimeout(deadline.remaining())
                                 if response.status != 200:
-                                    if persistent_chat and response.status == 400 and _is_runtime_context_error(response):
+                                    context_error = (
+                                        persistent_chat and response.status == 400 and _is_runtime_context_error(response)
+                                    )
+                                    if deadline is not None:
+                                        deadline.finish()
+                                    if context_error:
+                                        verifying = True
                                         verify_server()
+                                        generation_diagnostics.reject_context(phase, http_status=400, **fields)
                                         raise RuntimeContextLimitError("The conversation exceeds the model context")
+                                    generation_diagnostics.failure(
+                                        phase, "runtime_http_error", http_status=response.status, **fields,
+                                    )
                                     raise RuntimeObservationError(f"Observed llama-server returned HTTP {response.status}")
                                 body = response.read((1 << 20) + 1)
+                                if deadline is not None:
+                                    deadline.finish()
                                 if measure_vulkan:
                                     after = time.monotonic()
                                     after_counters = _drm_compute_counters(child, target)
@@ -969,14 +1178,64 @@ class LlamaServerLoadObserver:
                                         f"before={counters!r} after={after_counters!r} deltas={deltas!r}"
                                     )
                                 if len(body) > 1 << 20:
+                                    generation_diagnostics.failure(phase, "response_shape_invalid", **fields)
                                     raise RuntimeObservationError("Observed llama-server completion is too large")
                                 payload = json.loads(body)
                                 if not isinstance(payload, dict):
+                                    generation_diagnostics.failure(phase, "response_shape_invalid", **fields)
                                     raise RuntimeObservationError("Observed llama-server returned an invalid completion")
-                                verify_server()
+                                verifying = True
+                                verify_server(check_final_age=deadline is not None)
                                 return payload
+                            except TimeoutError:
+                                if not verifying and active:
+                                    reason = "generation_timeout" if generation else "count_timeout"
+                                    generation_diagnostics.failure(phase, reason, **fields)
+                                    report_exit_before_cleanup(phase)
+                                raise
+                            except (OSError, http.client.HTTPException, ValueError) as error:
+                                if verifying:
+                                    raise
+                                if deadline is not None and deadline.expired():
+                                    if active:
+                                        generation_diagnostics.failure(phase, "generation_timeout", **fields)
+                                        report_exit_before_cleanup(phase)
+                                    raise TimeoutError("Observed chat generation deadline expired") from error
+                                if active:
+                                    disconnected = isinstance(error, (OSError, http.client.RemoteDisconnected,
+                                                                      http.client.IncompleteRead))
+                                    reason = "runtime_disconnected" if disconnected else "response_decode_error"
+                                    generation_diagnostics.failure(phase, reason, **fields)
+                                    report_exit_before_cleanup(phase)
+                                if not persistent_chat:
+                                    raise RuntimeObservationError(_RUN_PROTOCOL_FAILURE) from error
+                                raise
+                            except RuntimeObservationError:
+                                if active:
+                                    report_exit_before_cleanup(phase)
+                                raise
+                            except Exception:
+                                if active:
+                                    generation_diagnostics.failure(phase, "internal_error", **fields)
+                                raise
                             finally:
-                                conn.close()
+                                try:
+                                    if deadline is None:
+                                        conn.close()
+                                    else:
+                                        with ExitStack() as cleanup:
+                                            cleanup.callback(conn.close)
+                                            if response is not None:
+                                                cleanup.callback(response.close)
+                                            cleanup.callback(deadline.close)
+                                except BaseException as error:
+                                    generation_diagnostics.cleanup(succeeded=False)
+                                    if (
+                                        not persistent_chat and not isinstance(error, TimeoutError)
+                                        and isinstance(error, (OSError, http.client.HTTPException))
+                                    ):
+                                        raise RuntimeObservationError(_RUN_PROTOCOL_FAILURE) from error
+                                    raise
 
                         if persistent_chat:
                             if isinstance(prompt, str):
@@ -991,9 +1250,12 @@ class LlamaServerLoadObserver:
                                 generation=False,
                             ).get("input_tokens")
                             if type(token_count) is not int or token_count < _MIN_COUNTED_CHAT_INPUT_TOKENS:
+                                reason = "token_count_missing" if token_count is None else "token_count_invalid"
+                                generation_diagnostics.failure("count", reason, timeout_seconds=5.0, max_tokens=limit)
                                 raise RuntimeObservationError("Observed llama-server returned an invalid context size")
                             context_tokens = details.context_tokens or OBSERVED_CHAT_DEFAULT_CONTEXT
                             if token_count + output_budget > context_tokens - _SERVER_CHAT_CONTEXT_RESERVE:
+                                generation_diagnostics.reject_context(timeout_seconds=5.0, max_tokens=limit)
                                 raise RuntimeContextLimitError("The conversation exceeds the model context")
                             if limit is None:
                                 return True, {}
@@ -1025,7 +1287,7 @@ class LlamaServerLoadObserver:
                     issued = VerifiedGGUFLoad(
                         target, self._fingerprint[0], artifact_identity,
                         self._fingerprint[1], evidence, _issuer=_GGUF_OBSERVATION_ISSUER,
-                        _still_active=lambda: active and process.poll() is None and receipt is issued,
+                        _still_active=lambda: active and process_running() and receipt is issued,
                         _complete=complete,
                         _refresh_chat=refresh_chat if persistent_chat else None,
                     )
@@ -1034,7 +1296,13 @@ class LlamaServerLoadObserver:
                 receipt = issue_receipt()
                 if persistent_chat:
                     details = dataclass_replace(details, stop_owned=stop_owned)
+                ready = True
                 yield receipt, details
+            except Exception:
+                if not ready and active:
+                    report_exit_before_cleanup("verification")
+                    generation_diagnostics.failure("verification", "verification_failed")
+                raise
             finally:
                 stop_owned()
 

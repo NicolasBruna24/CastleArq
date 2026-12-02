@@ -25,7 +25,10 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 from .api import APIConfigurationError, serve
-from .runtime_artifact_observer import LlamaServerLoadObserver, RuntimeObservationError, ServerVulkanTarget
+from .runtime_artifact_observer import (
+    LlamaServerLoadObserver, RuntimeObservationError, ServerVulkanTarget,
+    validate_observed_chat_generation_timeout,
+)
 from .run_service import (
     ChatDependencies,
     ChatLaunchFailedError,
@@ -3243,6 +3246,7 @@ def serve_command(
     llama_server_sha256: str | None = None,
     observed_content_id: str | None = None,
     observed_vulkan: list[str] | None = None,
+    observed_chat_generation_timeout_seconds: int | None = None,
 ) -> int:
     """Start the HTTP API server (loopback-only).
 
@@ -3277,7 +3281,10 @@ def serve_command(
     """
     host = host or "127.0.0.1"
     port = 8000 if port is None else port
-    if all(value is None for value in (llama_server, llama_server_sha256, observed_content_id, observed_vulkan)):
+    if all(value is None for value in (
+        llama_server, llama_server_sha256, observed_content_id, observed_vulkan,
+        observed_chat_generation_timeout_seconds,
+    )):
         return serve(host=host, port=port, model_store=model_store)
 
     if not llama_server or not llama_server_sha256 or not observed_content_id:
@@ -3289,6 +3296,10 @@ def serve_command(
         return 2
     try:
         observer_options = {}
+        if observed_chat_generation_timeout_seconds is not None:
+            observer_options["chat_generation_timeout_seconds"] = validate_observed_chat_generation_timeout(
+                observed_chat_generation_timeout_seconds,
+            )
         if observed_vulkan is not None:
             device, pci, icd, plugin_sha256 = observed_vulkan
             observer_options["vulkan_target"] = ServerVulkanTarget(device, pci, Path(icd), plugin_sha256)
@@ -3298,6 +3309,11 @@ def serve_command(
                 raise ValueError("CASTLEARQ_CHAT_CONTEXT_MAX must be an integer token count")
             observer_options["chat_context_max"] = int(context_max)
         observer = LlamaServerLoadObserver(llama_server, llama_server_sha256, **observer_options)
+        if observed_chat_generation_timeout_seconds is not None:
+            print(
+                f"Observed GGUF chat generation timeout: {observer.chat_generation_timeout_seconds} seconds",
+                file=sys.stderr,
+            )
         return serve(
             host=host, port=port, model_store=model_store,
             server_load_observer=observer, observed_content_id=observed_content_id.lower(),
@@ -3555,6 +3571,10 @@ def main() -> int:
     parser.add_argument("--llama-server", help="absolute path to the observed llama-server executable for serve")
     parser.add_argument("--llama-server-sha256", help="expected SHA-256 of --llama-server")
     parser.add_argument("--observed-content-id", help="GGUF SHA-256 eligible for observed execution in serve")
+    parser.add_argument(
+        "--observed-chat-generation-timeout-seconds", metavar="N",
+        help="generation timeout for observed GGUF chat in serve (45 to 75 seconds, default: 45)",
+    )
     parser.add_argument(
         "--observed-vulkan", nargs=4, metavar=("DEVICE", "PCI", "ICD", "PLUGIN_SHA256"),
         help="configure a single verified Vulkan target for observed /v1/run",
@@ -3828,9 +3848,19 @@ def main() -> int:
             validate_execution_timeout(args.timeout)
         except ValueError as error:
             parser.error(str(error))
-    for flag in ("host", "port", "llama_server", "llama_server_sha256", "observed_content_id"):
+    for flag in (
+        "host", "port", "llama_server", "llama_server_sha256", "observed_content_id",
+        "observed_chat_generation_timeout_seconds",
+    ):
         if getattr(args, flag) is not None and args.command != "serve":
             parser.error(f"--{flag.replace('_', '-')} is not valid for command '{args.command}'")
+    observed_timeout = None
+    if args.observed_chat_generation_timeout_seconds is not None:
+        raw_timeout = args.observed_chat_generation_timeout_seconds
+        digits = raw_timeout.lstrip("0")
+        if not raw_timeout.isascii() or not raw_timeout.isdecimal() or len(digits) > 2:
+            parser.error("--observed-chat-generation-timeout-seconds requires an ASCII integer from 45 to 75")
+        observed_timeout = int(digits or "0")
     # B9.99 (B3): the admitted-model options belong to the admitted command
     # only. Dashes in argparse map to underscores in `args`.
     for flag in (
@@ -4038,6 +4068,7 @@ def main() -> int:
             llama_server=args.llama_server, llama_server_sha256=args.llama_server_sha256,
             observed_content_id=args.observed_content_id,
             observed_vulkan=args.observed_vulkan,
+            observed_chat_generation_timeout_seconds=observed_timeout,
         )
     elif args.command == "admitted":
         return _admitted_command(

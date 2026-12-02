@@ -1,5 +1,70 @@
 # CastleArq Core changelog
 
+## 0.7.1
+
+Maintenance acceptance status is `RELEASE_READY_WITH_KNOWN_LIMITATIONS`.
+This source is prepared for packaging and publication validation.
+
+### Fixes
+
+- **FIX-001.** Core closes the partially initialized HTTP server socket when
+  construction fails, preserves the original `EADDRINUSE` error and leaves
+  the supplied chat registry intact.
+- **FIX-002.** Observed GGUF generation emits structured local diagnostics
+  with a correlation ID for each attempt and separate events for the primary
+  failure and any subsequent cleanup failure. The observed `POST /v1/run`
+  transport and response protocol failure branch uses a sanitized fixed message
+  while preserving HTTP 503, `EXECUTION_FAILED` and the JSON schema.
+- **FIX-003.** Set `--observed-chat-generation-timeout-seconds 60` on
+  `castlearq serve` with the observed GGUF configuration to opt into an
+  extended HTTP exchange deadline for observed GGUF chat. The accepted range
+  is 45–75 seconds. The default of 45 seconds keeps the existing socket
+  timeout. Values from 46 to 75 apply a single monotonic deadline to the
+  generation exchange. Authorization, counting, final verification and
+  cleanup contribute separately to total turn time. Receipt validity remains
+  120 seconds and the generation limit remains 1022 tokens.
+
+See the [complete 60-second configuration example](docs/http-api.md#observed-gguf-chat-generation-timeout).
+
+### Known limitations
+
+- **BUG-002 · Open.** Models with separated reasoning can exhaust their
+  generation budget without returning visible text. This occurred with
+  64 tokens in one run and with 1022 tokens in a separate run. Core continues
+  to reject those responses. Automatic retries and reasoning changes are
+  outside this maintenance release.
+- **BUG-003 · `MITIGATION_VALIDATED — PROFILE SPECIFIC`.** The opt-in
+  60-second setting accepted a valid generation exchange of 47.099 seconds
+  on Qwen 3.8 27B Q4_K_M, Intel Arc Pro B70, Vulkan0 and llama.cpp build
+  10666, at 4096 context and a budget of 1022 tokens. The internal cause
+  of the historical timeouts remains undetermined. Other prompts and
+  profiles can still time out. The default remains 45 seconds.
+- Response quality depends on the model. R3 confirmed both short FastAPI
+  requests at the HTTP level and both programming turns in the same session.
+  The requested directory structure in the short FastAPI responses and the
+  preservation of all three assertions in the programming responses remain
+  unverified.
+
+### Validation
+
+- **Ordinary test suite.** 3639 tests and 3045 subtests passed, 4 tests were
+  skipped and 0 failed. Receipt-expiry boundaries, correlation, cancellation
+  races and cleanup paths were exercised with deterministic fixtures.
+- **Real hardware.** Qwen used 66/66 layers on Vulkan0 in the tested profile.
+  A valid HTTP generation exchange exceeded 45 seconds. Active cancellation
+  completed in 5.22 seconds and server shutdown during generation completed
+  in 5.33 seconds. The isolated activity left no processes or listeners behind.
+
+### Debian metadata
+
+The repository's `docs/release/v0.7.1-debian-changelog` declares
+`castlearq-core 0.7.1-1` as `UNRELEASED`. The validated CA-09 recipe is
+in `castlearq-core_0.7.0-1.debian.tar.xz` from the prior release, outside
+the Core source tree. Its SHA-256 is
+`1c7d18092c3c5bc65220968bdc7ed8fc91498c972331cd1be7e41847d5a96bd5`.
+Use the prepared changelog as `debian/changelog` in the verified Debian
+staging tree during the packaging phase.
+
 ## 0.7.0 · Independent Core candidate
 
 - Observed GGUF CPU and validated Intel Vulkan profiles support managed artifact identity, compatibility evaluation, strict admission and point inference.
