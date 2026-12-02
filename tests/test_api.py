@@ -29,12 +29,16 @@ The gate itself is the real one -- only its inputs are doubles.
 
 from __future__ import annotations
 
+import errno
 import http.client
+import io
 import json
+import socket
 import tempfile
 import threading
 import tomllib
 import unittest
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -44,6 +48,8 @@ from castlearq.api import (
     MAX_REQUEST_BODY_BYTES,
     build_server,
     get_version,
+    _APIServer,
+    _ChatSessionRegistry,
     _artifact_dto,
     list_artifact_dtos,
     list_model_dtos,
@@ -414,10 +420,57 @@ class ServerLifecycleTests(unittest.TestCase):
             self.assertEqual(host, HOST)
             self.assertNotEqual(port, 0)
 
+    def test_address_in_use_closes_partial_server_without_touching_registry(self):
+        registry = mock.Mock(spec=_ChatSessionRegistry)
+        # Retain the partial instance so collection cannot close its socket for us.
+        failed = _APIServer.__new__(_APIServer)
+        with socket.socket() as listener:
+            listener.settimeout(2)
+            listener.bind((HOST, 0))
+            listener.listen()
+            address = listener.getsockname()
+            try:
+                with self.assertRaises(OSError) as raised:
+                    failed.__init__(address, BaseHTTPRequestHandler, chat_registry=registry)
+
+                self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
+                self.assertEqual(failed.socket.fileno(), -1)
+                self.assertEqual(registry.mock_calls, [])
+
+                with socket.create_connection(address, timeout=2) as client:
+                    connection, peer = listener.accept()
+                    with connection:
+                        self.assertEqual(peer, client.getsockname())
+            finally:
+                if hasattr(failed, "socket"):
+                    failed.socket.close()
+
     def test_server_can_be_shutdown_cleanly(self):
         harness = ServerHarness()
         harness.stop()
         self.assertFalse(harness.thread.is_alive())
+
+    def test_server_closes_openvino_service_before_draining_registry(self):
+        registry = mock.Mock(spec=_ChatSessionRegistry)
+        service = mock.Mock()
+        calls = mock.Mock()
+        calls.attach_mock(registry.begin_shutdown, "begin_shutdown")
+        calls.attach_mock(service.close, "close_service")
+        calls.attach_mock(registry.close_all, "close_all")
+
+        server = build_server(HOST, 0, chat_registry=registry)
+        server._openvino_service = service
+        socket_at_service_close = []
+        service.close.side_effect = lambda: socket_at_service_close.append(server.fileno())
+
+        server.server_close()
+
+        self.assertEqual(socket_at_service_close, [-1])
+        self.assertEqual(calls.mock_calls, [
+            mock.call.begin_shutdown(),
+            mock.call.close_service(),
+            mock.call.close_all(),
+        ])
 
     def test_non_loopback_hosts_are_rejected(self):
         for bad_host in ("0.0.0.0", "192.168.1.10", "", "10.0.0.1"):
@@ -448,6 +501,59 @@ class ServerLifecycleTests(unittest.TestCase):
         with mock.patch("sys.argv", argv), self.assertRaises(SystemExit) as caught:
             cli_main()
         self.assertEqual(caught.exception.code, 2)
+
+    def test_cli_observed_chat_generation_timeout(self):
+        flag = "--observed-chat-generation-timeout-seconds"
+        argv = [
+            "castlearq", "serve", "--llama-server", "/simulated/llama-server",
+            "--llama-server-sha256", "a" * 64, "--observed-content-id", "b" * 64,
+        ]
+        for seconds in (None, 45, 60, 75):
+            with self.subTest(seconds=seconds):
+                requested = [flag, str(seconds)] if seconds is not None else []
+                with (
+                    mock.patch("sys.argv", argv + requested),
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as output,
+                    mock.patch("castlearq.main.LlamaServerLoadObserver") as observer,
+                    mock.patch("castlearq.main.serve", return_value=0) as serve,
+                ):
+                    observer.return_value.chat_generation_timeout_seconds = seconds or 45
+                    self.assertEqual(cli_main(), 0)
+                options = {} if seconds is None else {"chat_generation_timeout_seconds": seconds}
+                observer.assert_called_once_with("/simulated/llama-server", "a" * 64, **options)
+                self.assertIs(serve.call_args.kwargs["server_load_observer"], observer.return_value)
+                self.assertEqual(output.getvalue().splitlines(), [] if seconds is None else [
+                    f"Observed GGUF chat generation timeout: {seconds} seconds",
+                ])
+
+    def test_cli_rejects_observed_chat_generation_timeout_before_startup(self):
+        flag = "--observed-chat-generation-timeout-seconds"
+        observed = ["--llama-server", "/simulated/llama-server",
+                    "--llama-server-sha256", "a" * 64, "--observed-content-id", "b" * 64]
+        cases = [
+            ["serve"] + observed + [f"{flag}={value}"]
+            for value in ("44", "76", "-1", "60.0", "nan", "inf", "", "６０", "+60", " 60")
+        ] + [
+            ["models", flag, "60"],
+            ["serve", flag, "60"],
+            ["serve", "--llama-server", "/simulated/llama-server", flag, "60"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                with (
+                    mock.patch("sys.argv", ["castlearq", *args]),
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as output,
+                    mock.patch("castlearq.main.LlamaServerLoadObserver") as observer,
+                    mock.patch("castlearq.main.serve") as serve,
+                ):
+                    try:
+                        status = cli_main()
+                    except SystemExit as error:
+                        status = error.code
+                self.assertEqual(status, 2)
+                self.assertTrue(output.getvalue())
+                observer.assert_not_called()
+                serve.assert_not_called()
 
 
 def _evaluation(

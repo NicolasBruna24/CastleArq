@@ -1,0 +1,16 @@
+castlearq-core (0.7.1-1) UNRELEASED; urgency=medium
+
+  * Package the CastleArq Core 0.7.1 maintenance source.
+  * Preserve the original bind error and clean up the partial HTTP server.
+  * Include local observed GGUF generation diagnostics and the opt-in
+    extended generation deadline for observed GGUF chat.
+  * Document the remaining limitations and the validated Vulkan profile.
+
+ -- Nicolás Bruna <brunafuentealba@gmail.com>  Mon, 30 Nov 2026 11:24:33 -0300
+
+castlearq-core (0.7.0-1) stonking; urgency=medium
+
+  * Initial Debian packaging for the published CastleArq Core 0.7.0 source.
+  * Keep models and inference runtimes external to the package.
+
+ -- Nicolás Bruna <brunafuentealba@gmail.com>  Sun, 29 Nov 2026 18:00:00 -0300

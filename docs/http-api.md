@@ -36,6 +36,32 @@ Send that object to `POST /v1/chat/sessions`, then send a turn to the returned s
 
 For restoration, open a new admitted session with matching identity and `initial_history` as alternating complete `{"role":"user","content":"…"}` and `{"role":"assistant","content":"…"}` messages. Vulkan restoration requires the original device fingerprint. Close the prior GGUF session via DELETE before reopening. GGUF cancellation stops the owned runtime with a grace period and requires a new session. OpenVINO CPU cancellation is cooperative. A cancelled turn does not become confirmed history.
 
+## Observed GGUF chat generation timeout
+
+For observed GGUF chat on CPU or Vulkan, `serve` accepts
+`--observed-chat-generation-timeout-seconds N` with a whole number from
+45 to 75. The option requires the observed llama-server path, SHA-256 and
+content ID. This example starts a Vulkan instance with a 60-second deadline.
+
+```bash
+castlearq serve --model-store "$STORE" \
+  --llama-server "$RUNTIME_DIR/llama-server" --llama-server-sha256 "$SERVER_SHA" \
+  --observed-content-id "$CONTENT_ID" \
+  --observed-vulkan Vulkan0 "$PCI_BDF" "$VULKAN_ICD" "$VULKAN_PLUGIN_SHA" \
+  --observed-chat-generation-timeout-seconds 60
+```
+
+Omitting the option or setting it to 45 preserves the existing 45-second
+socket timeout. A higher value sets one monotonic deadline for the generation
+exchange, from connecting to reading the complete reply. Authorization,
+the separate 5-second counting socket timeout and cleanup can add to the
+client's total request time. The same admitted 120-second receipt must cover
+the generation deadline and the final verification. Failures retain the
+existing HTTP contract and a failed turn is not added to history.
+
+With some models, a small token budget can end with separated reasoning
+and no visible text. Core rejects that response.
+
 | Status or code | What to check |
 | --- | --- |
 | 400 `REQUEST_INVALID` | JSON schema, field types and explicit destination |

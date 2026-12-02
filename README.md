@@ -12,9 +12,11 @@ execution against that runtime.
 Core also manages local OpenVINO models. The project is independent and focuses
 on tested Intel hardware.
 
-> **Version note.** This source declares Core `0.7.0` and is being validated
+> **Version note.** This source declares Core `0.7.1` and is being validated
 > as a local candidate. Publication status is tracked separately. Identify it
-> by its source revisions, package versions and package hashes.
+> by its source revisions, package versions and package hashes. See the
+> [0.7.1 maintenance notes](CHANGELOG.md#071) for the validated profiles and
+> known limitations.
 
 The scope proposed here is independent Core. Desktop remains a private
 candidate pending its Qt stability blocker.
@@ -87,12 +89,12 @@ From the directory containing the selected wheel, sdist and its `SHA256SUMS`:
 sha256sum -c SHA256SUMS
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index ./castlearq-0.7.0-py3-none-any.whl
+python -m pip install --no-index ./castlearq-0.7.1-py3-none-any.whl
 python -m pip check
 castlearq --version
 ```
 
-For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools and wheel, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.7.0.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the initial public scope.
+For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools and wheel, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.7.1.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the initial public scope.
 
 Use `castlearq store` to inspect the active ModelStore. To isolate an import and its executions, supply the same absolute `--model-store PATH` to each command. Without it, Core looks at the configured model directory, XDG storage and the documented legacy fallback. Verify that enough disk space is available for a managed copy of the model.
 

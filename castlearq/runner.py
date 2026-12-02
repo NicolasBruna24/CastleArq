@@ -30,6 +30,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Protocol
 
+from . import _generation_diagnostics as generation_diagnostics
 from .execution import (
     ExecutableArtifact,
     ExecutionDiagnostics,
@@ -51,7 +52,9 @@ from .runtime_devices import (
     verify_device_pci_identity,
 )
 from .runtime_metrics import parse_llama_human_output
-from .runtime_artifact_observer import RuntimeObservationError, VerifiedGGUFLoad, observed_chat_output
+from .runtime_artifact_observer import (
+    RuntimeObservationError, VerifiedGGUFLoad, _record_observed_output, observed_chat_output,
+)
 from .runtimes import RuntimeCapability
 
 
@@ -417,14 +420,24 @@ class LlamaCppRunner(ModelRunner):
         )
         started = datetime.now(timezone.utc)
         monotonic_start = time.monotonic()
+        verifying = True
         try:
             evidence = receipt.evidence_for(load_target) if vulkan else None
+            verifying = False
             use_chat, payload = receipt.complete_on_observed_server(
                 load_target, request.prompt, request.max_tokens, request.timeout_seconds or 60.0,
             )
         except TimeoutError:
+            generation_diagnostics.failure(
+                "generation", "generation_timeout", max_tokens=request.max_tokens,
+                timeout_seconds=request.timeout_seconds or 60.0,
+            )
             return self._error_result(ExecutionErrorCode.TIMEOUT, "Observed llama-server timed out")
         except (RuntimeObservationError, OSError, ValueError, http.client.HTTPException) as error:
+            if verifying or isinstance(error, RuntimeObservationError):
+                generation_diagnostics.failure("verification", "verification_failed", max_tokens=request.max_tokens)
+            else:
+                generation_diagnostics.failure("generation", "internal_error", max_tokens=request.max_tokens)
             return self._error_result(ExecutionErrorCode.PROCESS_FAILED, str(error))
 
         if use_chat:
@@ -439,11 +452,12 @@ class LlamaCppRunner(ModelRunner):
             not isinstance(text, str) or not text.strip()
             or type(count) is not int or not 1 <= count <= request.max_tokens
         ):
+            _record_observed_output(payload, text, count, request.max_tokens, use_chat=use_chat, accepted=False)
             return self._error_result(
                 ExecutionErrorCode.PROCESS_FAILED,
                 "Observed llama-server did not return text and a token count within the request limit",
             )
-        return ExecutionResult(
+        result = ExecutionResult(
             True, 0, text, "",
             diagnostics=self._diagnostics(
                 started, monotonic_start, text.encode(), b"", 0, False, True,
@@ -455,6 +469,8 @@ class LlamaCppRunner(ModelRunner):
             ),
             offload_evidence=evidence.offload_evidence if evidence is not None else None,
         )
+        _record_observed_output(payload, text, count, request.max_tokens, use_chat=use_chat, accepted=True)
+        return result
 
     def _run_server_mode(
         self,

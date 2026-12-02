@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
+from . import _generation_diagnostics as generation_diagnostics
+from .execute_model import ExecuteAdmissionDeniedError, ExecutePreparationError
 from .execution import ExecutableArtifact, ExecutionTarget, RuntimeMetrics, RuntimeMetricSource
 from .execution_preparation import AdmissionDeniedError
 from .openvino_admission_linkage import OpenVINOAdmission
@@ -48,11 +50,12 @@ from .openvino_inference import (
 )
 from .openvino_preparation import OpenVINOPreparationError
 from .openvino_resolution import OpenVINOArtifactIdentity
+from .resolver import ModelArtifactResolutionError
 from .runtime_artifact_observer import (
-    ChatMessages, OBSERVED_CHAT_DEFAULT_TOKENS,
-    RuntimeContextLimitError, RuntimeObservationError, VerifiedGGUFLoad,
+    ChatMessages, OBSERVED_CHAT_DEFAULT_TOKENS, OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
+    RuntimeContextLimitError, RuntimeObservationError, VerifiedGGUFLoad, _record_observed_output,
     observed_chat_generation_timing, observed_chat_output,
-    observed_chat_max_tokens,
+    observed_chat_max_tokens, validate_observed_chat_generation_timeout,
 )
 from .runtime_metrics import parse_llama_human_output
 from .runtimes import RuntimeCapability
@@ -154,7 +157,11 @@ class ObservedLlamaServerChatSession(ChatSession):
         self, authorize: Callable[[], VerifiedGGUFLoad], release: Callable[[], None], pid: int,
         *, context_tokens: int | None = None, initial_turns: tuple[ChatTurn, ...] = (),
         context_size: int | None = None,
+        generation_timeout_seconds: int = OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
     ) -> None:
+        self._generation_timeout_seconds = validate_observed_chat_generation_timeout(
+            generation_timeout_seconds,
+        )
         self._authorize = authorize
         self._release = release
         self.pid = pid
@@ -193,12 +200,15 @@ class ObservedLlamaServerChatSession(ChatSession):
                 raise ChatContextLimitError("The conversation or message exceeds the context limit")
             self._active_operation = operation_id
             self.state = ChatSessionState.GENERATING
+        authorizing = True
         try:
             receipt = self._authorize()
+            authorizing = False
             messages = observed_chat_messages(self.turns) + ({"role": "user", "content": prompt},)
-            payload = receipt.complete_chat_on_observed_server(messages, limit, 45.0)
+            payload = receipt.complete_chat_on_observed_server(messages, limit, self._generation_timeout_seconds)
             output, count = observed_chat_output(payload)
             if not isinstance(output, str) or not output.strip() or (type(count) is int and count > limit):
+                _record_observed_output(payload, output, count, limit, use_chat=True, accepted=False)
                 raise RuntimeObservationError("Observed llama-server returned an invalid chat response")
             metrics = None
             if type(count) is int and count > 0:
@@ -209,6 +219,15 @@ class ObservedLlamaServerChatSession(ChatSession):
                     source=RuntimeMetricSource.LLAMA_SERVER_JSON,
                 )
             turn = ChatTurn(prompt, output, metrics=metrics)
+            extended = self._generation_timeout_seconds > OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS
+            with self._lock:
+                committed = self.state is ChatSessionState.GENERATING
+                if committed:
+                    if extended:
+                        receipt._require_fresh()
+                    self._turns.append(turn)
+                    self._active_operation = None
+                    self.state = ChatSessionState.READY
         except BaseException as error:
             with self._lock:
                 if self.state is not ChatSessionState.GENERATING:
@@ -218,14 +237,25 @@ class ObservedLlamaServerChatSession(ChatSession):
                     self.state = ChatSessionState.READY
                     raise ChatContextLimitError(str(error)) from error
                 self.state = ChatSessionState.FAILED
+            if authorizing:
+                if not isinstance(error, (AdmissionDeniedError, ExecuteAdmissionDeniedError)):
+                    expected = isinstance(error, (
+                        ExecutePreparationError, ModelArtifactResolutionError, RuntimeObservationError, OSError,
+                    ))
+                    reason = "verification_failed" if expected else "internal_error"
+                    generation_diagnostics.failure("verification", reason, max_tokens=limit)
+            elif isinstance(error, RuntimeObservationError):
+                generation_diagnostics.failure("verification", "verification_failed", max_tokens=limit)
+            else:
+                generation_diagnostics.failure("generation", "internal_error", max_tokens=limit)
             self._release_runtime()
             raise
-        with self._lock:
-            if self.state is not ChatSessionState.GENERATING:
-                raise ChatTurnInterrupted("The turn was interrupted")
-            self._turns.append(turn)
-            self._active_operation = None
-            self.state = ChatSessionState.READY
+        if not committed:
+            raise ChatTurnInterrupted("The turn was interrupted")
+        _record_observed_output(
+            payload, output, count, limit, use_chat=True, accepted=True,
+            timeout_seconds=self._generation_timeout_seconds if extended else None,
+        )
         return turn
 
     def request_cancel(self, operation_id: str) -> str:
