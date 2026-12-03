@@ -35,12 +35,15 @@ import subprocess
 import threading
 from pathlib import Path
 import time
+from uuid import UUID
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
 from . import _generation_diagnostics as generation_diagnostics
+from ._generation_diagnostics import Restriction
+from ._prolonged_chat import EXPERIMENTAL_TARGET, ProlongedChatPolicy, ProlongedTurn, ProlongedTurnError
 from .execute_model import ExecuteAdmissionDeniedError, ExecutePreparationError
 from .execution import ExecutableArtifact, ExecutionTarget, RuntimeMetrics, RuntimeMetricSource
 from .execution_preparation import AdmissionDeniedError
@@ -54,6 +57,7 @@ from .resolver import ModelArtifactResolutionError
 from .runtime_artifact_observer import (
     ChatMessages, OBSERVED_CHAT_DEFAULT_TOKENS, OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
     RuntimeContextLimitError, RuntimeObservationError, VerifiedGGUFLoad, _record_observed_output,
+    _observed_chat_choice,
     observed_chat_generation_timing, observed_chat_output,
     observed_chat_max_tokens, validate_observed_chat_generation_timeout,
 )
@@ -124,6 +128,10 @@ class ChatSession(ABC):
 class ChatContextLimitError(ChatSessionError):
     """The message or its conversation exceeds the context limit."""
 
+    def __init__(self, message: str, *, restriction: Restriction | None = None) -> None:
+        super().__init__(message)
+        self.restriction = restriction
+
 
 class ChatTurnInterrupted(ChatSessionError):
     """The turn lost the race to a cancellation or shutdown."""
@@ -145,29 +153,58 @@ def observed_chat_messages(turns: tuple[ChatTurn, ...]) -> ChatMessages:
     )
 
 
+DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES = 4096
+OBSERVED_CHAT_MESSAGE_BYTES_CEILING = 65536
+
+
+def validate_observed_chat_max_message_bytes(value: int) -> int:
+    if type(value) is not int or not (
+        DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES <= value <= OBSERVED_CHAT_MESSAGE_BYTES_CEILING
+    ):
+        raise ValueError(
+            "Observed GGUF chat message limit must be an integer from "
+            f"{DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES} to {OBSERVED_CHAT_MESSAGE_BYTES_CEILING} bytes"
+        )
+    return value
+
+
 class ObservedLlamaServerChatSession(ChatSession):
     """A bounded conversation on one owned and continuously verified server."""
 
     max_tokens = OBSERVED_CHAT_DEFAULT_TOKENS
     max_turns = 32
     max_attempts = 256
-    max_message_bytes = 4096
 
     def __init__(
-        self, authorize: Callable[[], VerifiedGGUFLoad], release: Callable[[], None], pid: int,
+        self, authorize: Callable[..., VerifiedGGUFLoad], release: Callable[[], None], pid: int,
         *, context_tokens: int | None = None, initial_turns: tuple[ChatTurn, ...] = (),
         context_size: int | None = None,
         generation_timeout_seconds: int = OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
+        max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
+        pilot_policy: ProlongedChatPolicy | None = None,
+        quarantine: Callable[[], None] | None = None,
     ) -> None:
         self._generation_timeout_seconds = validate_observed_chat_generation_timeout(
             generation_timeout_seconds,
         )
+        self._max_message_bytes = validate_observed_chat_max_message_bytes(max_message_bytes)
         self._authorize = authorize
         self._release = release
         self.pid = pid
         self.context_tokens = context_tokens
         self.context_size = context_size
         self.max_generation_tokens = observed_chat_max_tokens(context_tokens)
+        if pilot_policy is not None and (
+            context_size != EXPERIMENTAL_TARGET.slot or context_tokens != context_size or quarantine is None
+            or generation_timeout_seconds != OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS
+        ):
+            raise ValueError("Observed GGUF pilot requires its verified slot and cleanup policy")
+        self._pilot_policy = pilot_policy
+        self._quarantine = quarantine
+        self._pilot_operation: ProlongedTurn | None = None
+        self._pilot_cleanup_unconfirmed = False
+        if pilot_policy is not None:
+            self.max_generation_tokens = pilot_policy.max_tokens
         self._turns = list(initial_turns)
         self._lock = threading.Lock()
         self._release_lock = threading.Lock()
@@ -177,15 +214,40 @@ class ObservedLlamaServerChatSession(ChatSession):
         self.state = ChatSessionState.READY
 
     @property
+    def max_message_bytes(self) -> int:
+        return self._max_message_bytes
+
+    @property
+    def pilot_policy(self) -> ProlongedChatPolicy | None:
+        return self._pilot_policy
+
+    @property
     def turns(self) -> tuple[ChatTurn, ...]:
         with self._lock:
             return tuple(self._turns)
 
-    def send(self, prompt: str, *, operation_id: str | None = None, max_tokens: int | None = None) -> ChatTurn:
+    def send(
+        self, prompt: str, *, operation_id: str | None = None, max_tokens: int | None = None,
+        started: float | None = None, disconnected: Callable[[], bool] | None = None,
+    ) -> ChatTurn:
         limit = self.max_tokens if max_tokens is None else max_tokens
         if type(limit) is not int or not 1 <= limit <= self.max_generation_tokens:
             raise ChatTokenLimitError(
                 f"max_tokens must be an integer between 1 and {self.max_generation_tokens} for this session"
+            )
+        pilot = None
+        if self._pilot_policy is not None:
+            try:
+                parsed_id = UUID(operation_id) if isinstance(operation_id, str) else None
+                if parsed_id is None or parsed_id.version != 4 or str(parsed_id) != operation_id:
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError):
+                raise ChatSessionConfigError("Observed GGUF pilot requires a canonical UUID v4 operation_id") from None
+            assert self._quarantine is not None
+            pilot = ProlongedTurn(
+                time.monotonic() if started is None else started,
+                self._release_runtime, self._quarantine, disconnected or (lambda: False),
+                direct_policy=self._pilot_policy if self._pilot_policy.reasoning_mode == "direct" else None,
             )
         with self._lock:
             if self.state is not ChatSessionState.READY:
@@ -194,12 +256,26 @@ class ObservedLlamaServerChatSession(ChatSession):
                 if operation_id in self._used_operations:
                     raise ChatSessionConfigError("The operation has already been used")
                 if len(self._used_operations) >= self.max_attempts:
-                    raise ChatContextLimitError("The session reached its operation limit")
+                    raise ChatContextLimitError(
+                        "The session reached its operation limit", restriction=Restriction.OPERATION_LIMIT,
+                    )
                 self._used_operations.add(operation_id)
-            if len(self._turns) >= self.max_turns or len(prompt.encode("utf-8")) > self.max_message_bytes:
-                raise ChatContextLimitError("The conversation or message exceeds the context limit")
+            restriction = None
+            if len(self._turns) >= self.max_turns:
+                restriction = Restriction.TURN_LIMIT
+            elif len(prompt.encode("utf-8")) > self.max_message_bytes:
+                restriction = Restriction.MESSAGE_BYTES
+            if restriction is not None:
+                raise ChatContextLimitError(
+                    "The conversation or message exceeds the context limit", restriction=restriction,
+                )
             self._active_operation = operation_id
+            self._pilot_operation = pilot
+            if pilot is not None:
+                snapshot = tuple(self._turns)
             self.state = ChatSessionState.GENERATING
+        if pilot is not None:
+            return self._send_prolonged(pilot, snapshot, prompt, limit)
         authorizing = True
         try:
             receipt = self._authorize()
@@ -258,6 +334,83 @@ class ObservedLlamaServerChatSession(ChatSession):
         )
         return turn
 
+    def _send_prolonged(
+        self, pilot: ProlongedTurn, snapshot: tuple[ChatTurn, ...], prompt: str, limit: int,
+    ) -> ChatTurn:
+        result: ChatTurn | None = None
+        completed_payload: dict[str, object] | None = None
+
+        def check_snapshot() -> None:
+            if (self.state is not ChatSessionState.GENERATING or self._pilot_operation is not pilot
+                or tuple(self._turns) != snapshot):
+                raise ChatTurnInterrupted("The turn was interrupted")
+
+        def ready(turn: ChatTurn | None) -> None:
+            with self._lock:
+                pilot.check(client=True)
+                check_snapshot()
+                if turn is not None:
+                    self._turns.append(turn)
+                self._active_operation = None
+                self._pilot_operation = None
+                self.state = ChatSessionState.READY
+
+        def work() -> None:
+            nonlocal result, completed_payload
+            try:
+                initial = self._authorize(operation=pilot)
+                messages = observed_chat_messages(snapshot) + ({"role": "user", "content": prompt},)
+                payload, final = initial.complete_prolonged_chat(messages, limit, pilot)
+            except RuntimeContextLimitError as error:
+                pilot.reject_context(ChatContextLimitError(str(error)), lambda: ready(None))
+                return
+            output, count = observed_chat_output(payload)
+            if (
+                not isinstance(output, str) or not output.strip() or type(count) is not int
+                or not 1 <= count <= limit or _observed_chat_choice(payload).get("finish_reason") != "stop"
+            ):
+                _record_observed_output(payload, output, count, limit, use_chat=True, accepted=False, require_stop=True)
+                raise ChatProcessError("Observed GGUF pilot returned an invalid or incomplete response")
+            seconds, rate = observed_chat_generation_timing(payload, count, final.target.runtime_version)
+            result = ChatTurn(prompt, output, metrics=RuntimeMetrics(
+                generated_tokens=count, generation_time_seconds=seconds,
+                generation_tokens_per_second=rate, source=RuntimeMetricSource.LLAMA_SERVER_JSON,
+            ))
+            completed_payload = payload
+            pilot.publish(final, lambda: ready(result))
+
+        try:
+            pilot.run(work)
+        except ChatContextLimitError:
+            self._finish_pilot_abort(pilot)
+            raise
+        except BaseException as error:
+            self._finish_pilot_abort(pilot)
+            if isinstance(error, ProlongedTurnError):
+                if error.reason == "cancelled":
+                    raise ChatTurnInterrupted("The turn was interrupted") from None
+                raise ChatProcessError("Observed GGUF pilot turn did not complete") from None
+            raise
+        assert result is not None and completed_payload is not None and result.metrics is not None
+        _record_observed_output(
+            completed_payload, result.assistant, result.metrics.generated_tokens, limit,
+            use_chat=True, accepted=True, require_stop=True,
+        )
+        return result
+
+    def _finish_pilot_abort(self, pilot: ProlongedTurn) -> bool:
+        released = pilot.cleanup()
+        with self._lock:
+            if self._pilot_operation is pilot:
+                self._pilot_cleanup_unconfirmed = not released
+                self._pilot_operation = None
+                self._active_operation = None
+                self.state = (
+                    ChatSessionState.CLOSED if released and self.state is ChatSessionState.CANCELING
+                    else ChatSessionState.FAILED
+                )
+        return released
+
     def request_cancel(self, operation_id: str) -> str:
         """Reserve cancellation before stopping the server outside the state lock."""
         with self._lock:
@@ -271,8 +424,24 @@ class ObservedLlamaServerChatSession(ChatSession):
                 return "not_started"
             if self.state is not ChatSessionState.GENERATING or operation_id != self._active_operation:
                 return "not_active"
-            self._cancelled_operation = operation_id
-            self.state = ChatSessionState.CANCELING
+            pilot = self._pilot_operation
+            if pilot is None:
+                self._cancelled_operation = operation_id
+                self.state = ChatSessionState.CANCELING
+        if pilot is not None:
+            def claim() -> bool:
+                with self._lock:
+                    if self._pilot_operation is not pilot or self._active_operation != operation_id:
+                        return False
+                    self._cancelled_operation = operation_id
+                    self.state = ChatSessionState.CANCELING
+                    return True
+
+            if not pilot.revoke(ProlongedTurnError("generation", "cancelled"), claim):
+                return "not_active"
+            if not self._finish_pilot_abort(pilot):
+                raise ChatProcessError("Owned runtime shutdown was not confirmed")
+            return "cancelled"
         self.close()
         return "cancelled"
 
@@ -287,7 +456,28 @@ class ObservedLlamaServerChatSession(ChatSession):
         with self._lock:
             if self.state is ChatSessionState.CLOSED:
                 return
-            self.state = ChatSessionState.CANCELING
+            if self._pilot_cleanup_unconfirmed:
+                raise ChatProcessError("Owned runtime shutdown was not confirmed")
+            pilot = self._pilot_operation
+            if pilot is None:
+                self.state = ChatSessionState.CANCELING
+        if pilot is not None:
+            def claim() -> bool:
+                with self._lock:
+                    if self._pilot_operation is not pilot:
+                        return False
+                    self.state = ChatSessionState.CANCELING
+                    return True
+
+            pilot.revoke(ProlongedTurnError("generation", "cancelled"), claim)
+            with self._lock:
+                still_active = self._pilot_operation is pilot
+            if still_active:
+                if not self._finish_pilot_abort(pilot):
+                    raise ChatProcessError("Owned runtime shutdown was not confirmed")
+            else:
+                self.close()
+            return
         try:
             self._release_runtime()
         except Exception:
@@ -718,11 +908,15 @@ class OpenVINOChatSession(ChatSession):
         self._closing = threading.Event()
         self.state = ChatSessionState.STARTING
         try:
-            if (
-                len(initial_turns) > self.max_history_turns
-                or sum(len(user) + len(reply) for user, reply in self._history) >= self.max_history_chars
-            ):
-                raise ChatContextLimitError("Restored OpenVINO history exceeds the session limits")
+            if len(initial_turns) > self.max_history_turns:
+                raise ChatContextLimitError(
+                    "Restored OpenVINO history exceeds the session limits", restriction=Restriction.HISTORY_TURNS,
+                )
+            if sum(len(user) + len(reply) for user, reply in self._history) >= self.max_history_chars:
+                raise ChatContextLimitError(
+                    "Restored OpenVINO history exceeds the session limits",
+                    restriction=Restriction.HISTORY_CHARACTERS,
+                )
             self._service.initialize_chat(
                 admission, identity, device=device, history=tuple(self._history),
             )
@@ -746,7 +940,9 @@ class OpenVINOChatSession(ChatSession):
             if not prompt.strip():
                 raise ChatSessionConfigError("prompt must be non-empty")
             if len(prompt) > self.max_history_chars:
-                raise ChatContextLimitError("OpenVINO chat prompt exceeds 4000 characters")
+                raise ChatContextLimitError(
+                    "OpenVINO chat prompt exceeds 4000 characters", restriction=Restriction.MESSAGE_CHARACTERS,
+                )
 
             # Keep a contiguous suffix of complete exchanges. This guard caps
             # message storage and input text independently of model context.
@@ -754,7 +950,10 @@ class OpenVINOChatSession(ChatSession):
             remaining = self.max_history_chars - len(prompt)
             while sum(len(user) + len(reply) for user, reply in selected) > remaining:
                 if self._restoring:
-                    raise ChatContextLimitError("Prompt and restored OpenVINO history exceed the session limits")
+                    raise ChatContextLimitError(
+                        "Prompt and restored OpenVINO history exceed the session limits",
+                        restriction=Restriction.HISTORY_CHARACTERS,
+                    )
                 selected.pop(0)
 
             cancellation = None

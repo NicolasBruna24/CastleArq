@@ -44,10 +44,15 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace as dataclass_replace
 from math import isclose, isfinite
 from pathlib import Path
+from threading import Event
 from typing import Callable
 
 from . import _generation_diagnostics as generation_diagnostics
-from .gguf_reader import GGUFReadError, has_chat_template, read_context_length
+from ._generation_diagnostics import Restriction
+from ._prolonged_chat import EXPERIMENTAL_TARGET, ProlongedChatPolicy, ProlongedTurn
+from .gguf_reader import (
+    GGUFReadError, chat_template_sha256, has_chat_template, read_architecture_evidence, read_context_length,
+)
 from .runtime_artifact_evidence import (
     ArtifactObservation,
     RuntimeArtifactEvidence,
@@ -147,7 +152,7 @@ class RuntimeContextLimitError(RuntimeObservationError):
 
 
 ChatMessages = tuple[dict[str, str], ...]
-ServerCompletion = Callable[["VerifiedGGUFLoad", str | ChatMessages, int | None, float], tuple[bool, dict[str, object]]]
+ServerCompletion = Callable[..., tuple[bool, "dict[str, object] | tuple[dict[str, object], VerifiedGGUFLoad]"]]
 
 
 @dataclass(frozen=True)
@@ -190,6 +195,7 @@ class VerifiedGGUFLoad:
     target: GGUFLoadTarget
     executable_sha256: str
     observed_at: float
+    direct_policy: ProlongedChatPolicy | None
     _artifact_identity: tuple[int, int, int, int, int]
     _executable_identity: tuple[int, int, int, int, int]
     _process_id: int
@@ -197,7 +203,7 @@ class VerifiedGGUFLoad:
     _evidence: RuntimeArtifactEvidence
     _still_active: Callable[[], bool] | None
     _complete: ServerCompletion | None
-    _refresh_chat: Callable[[VerifiedGGUFLoad], VerifiedGGUFLoad] | None
+    _refresh_chat: Callable[..., VerifiedGGUFLoad] | None
 
     def __init__(
         self,
@@ -208,15 +214,17 @@ class VerifiedGGUFLoad:
         evidence: RuntimeArtifactEvidence,
         *,
         _issuer: object,
+        direct_policy: ProlongedChatPolicy | None = None,
         _still_active: Callable[[], bool] | None = None,
         _complete: ServerCompletion | None = None,
-        _refresh_chat: Callable[[VerifiedGGUFLoad], VerifiedGGUFLoad] | None = None,
+        _refresh_chat: Callable[..., VerifiedGGUFLoad] | None = None,
     ) -> None:
         if _issuer is not _GGUF_OBSERVATION_ISSUER:
             raise RuntimeObservationError("GGUF observation has no trusted issuer")
         object.__setattr__(self, "target", target)
         object.__setattr__(self, "executable_sha256", executable_sha256)
         object.__setattr__(self, "observed_at", time.monotonic())
+        object.__setattr__(self, "direct_policy", direct_policy)
         object.__setattr__(self, "_artifact_identity", artifact_identity)
         object.__setattr__(self, "_executable_identity", executable_identity)
         object.__setattr__(self, "_process_id", os.getpid())
@@ -271,9 +279,14 @@ class VerifiedGGUFLoad:
             raise RuntimeObservationError("Independent completion requires an independent observation")
         return self._complete(self, prompt, max_tokens, timeout)
 
-    def chat_receipt_for(self, target: GGUFLoadTarget) -> VerifiedGGUFLoad:
+    def chat_receipt_for(self, target: GGUFLoadTarget, operation: ProlongedTurn | None = None) -> VerifiedGGUFLoad:
         if self.target != target or self._refresh_chat is None:
             raise RuntimeObservationError("GGUF observation does not match the persistent chat target")
+        if operation is not None:
+            operation.verify_direct_policy(self)
+            return self._refresh_chat(self, operation)
+        if self.direct_policy is not None:
+            raise RuntimeObservationError("Direct GGUF chat requires its authorized turn policy")
         return self._refresh_chat(self)
 
     def complete_chat_on_observed_server(
@@ -286,10 +299,26 @@ class VerifiedGGUFLoad:
         _, payload = self._complete(self, messages, max_tokens, timeout)
         return payload
 
-    def verify_chat_history_fits(self, messages: ChatMessages) -> None:
+    def complete_prolonged_chat(
+        self, messages: ChatMessages, max_tokens: int, operation: ProlongedTurn,
+    ) -> tuple[dict[str, object], VerifiedGGUFLoad]:
+        operation.check()
+        operation.verify_direct_policy(self)
+        if self._refresh_chat is None or self._complete is None:
+            raise RuntimeObservationError("GGUF observation has no persistent server")
+        if self.evidence_for(self.target).observation is not ArtifactObservation.POSITIVE:
+            raise RuntimeObservationError("Generation requires a positive load observation")
+        _, result = self._complete(self, messages, max_tokens, 45.0, operation=operation)
+        return result
+
+    def verify_chat_history_fits(
+        self, messages: ChatMessages, *, direct_policy: ProlongedChatPolicy | None = None,
+    ) -> None:
         """Check the restored history with the owned server's tokenizer."""
         if self._refresh_chat is None or self._complete is None:
             raise RuntimeObservationError("GGUF observation has no persistent server")
+        if self.direct_policy != direct_policy:
+            raise RuntimeObservationError("Restored GGUF chat must match the observed rendering policy")
         self._complete(self, messages, None, 5.0)
 
 
@@ -310,7 +339,7 @@ def observed_chat_output(payload: dict[str, object]) -> tuple[object, object]:
 
 def _record_observed_output(
     payload: dict[str, object], output: object, count: object, limit: int, *,
-    use_chat: bool, accepted: bool, timeout_seconds: int | None = None,
+    use_chat: bool, accepted: bool, timeout_seconds: int | None = None, require_stop: bool = False,
 ) -> None:
     with suppress(Exception):
         if not generation_diagnostics.active():
@@ -337,6 +366,8 @@ def _record_observed_output(
             reason = "token_count_invalid"
         elif count > limit:
             reason = "token_count_over_budget"
+        elif require_stop and choice.get("finish_reason") != "stop":
+            reason = "finish_not_stop" if choice.get("finish_reason") == "length" else "finish_unknown"
         else:
             reason = None
         if accepted:
@@ -700,8 +731,8 @@ def _reported_slot_context(logs: str, maximum: int) -> int | None:
 class _GenerationHTTPDeadline:
     """Bound one exchange, including buffered reads with intermittent progress."""
 
-    def __init__(self, timeout: float) -> None:
-        self.ends_at = time.monotonic() + timeout
+    def __init__(self, timeout: float, *, ends_at: float | None = None) -> None:
+        self.ends_at = time.monotonic() + timeout if ends_at is None else ends_at
         self._lock = threading.Lock()
         self._finished = False
         self._expired = False
@@ -737,6 +768,11 @@ class _GenerationHTTPDeadline:
             self._expired = True
         with suppress(OSError):
             owned.shutdown(socket.SHUT_RDWR)
+
+    def interrupt(self) -> None:
+        owned = self._socket
+        if owned is not None:
+            self._interrupt(owned)
 
     def finish(self) -> None:
         with self._lock:
@@ -791,6 +827,7 @@ class LlamaServerLoadObserver:
         if not self._executable.is_absolute() or not os.access(self._executable, os.X_OK):
             raise RuntimeObservationError("llama-server executable is missing or not executable")
         self._fingerprint = _fingerprint_file(self._executable)
+        self._pilot_quarantine = Event()
         if self._fingerprint[0] != executable_sha256.lower():
             raise RuntimeObservationError("llama-server executable SHA-256 mismatch")
 
@@ -833,6 +870,25 @@ class LlamaServerLoadObserver:
     @property
     def chat_generation_timeout_seconds(self) -> int:
         return self._chat_generation_timeout_seconds
+
+    def supports_prolonged_chat(self, content_id: str | None) -> bool:
+        pinned = EXPERIMENTAL_TARGET
+        device = self.vulkan_device
+        physical = device.physical_identity if device is not None else None
+        return bool(
+            content_id == pinned.content_id and self._fingerprint[0] == pinned.executable_sha
+            and self._vulkan_plugin is not None and self._vulkan_plugin[1][0] == pinned.plugin_sha
+            and (self.capability.version or "").removeprefix("version:").strip() == pinned.version
+            and self._chat_context_max == pinned.slot
+            and self._chat_generation_timeout_seconds == OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS
+            and device is not None and device.identifier == pinned.device
+            and physical is not None and physical.verified and physical.matches(
+                PhysicalDeviceIdentity(pci_bdf=pinned.pci, vendor_id=pinned.vendor, device_id=pinned.device_id)
+            )
+        )
+
+    def quarantine_prolonged_chat(self) -> None:
+        self._pilot_quarantine.set()
 
     def _configure_vulkan(
         self, config: ServerVulkanTarget, version: str, help_text: str,
@@ -911,12 +967,60 @@ class LlamaServerLoadObserver:
         if _fingerprint_file(self._executable) != self._fingerprint:
             raise RuntimeObservationError("llama-server executable changed after verification")
 
+    def _verify_direct_libraries(self, child: Path | None = None) -> None:
+        runtime_dir = self._executable.resolve().parent
+        for name, expected_sha256 in EXPERIMENTAL_TARGET.direct_libraries:
+            library = (runtime_dir / name).resolve()
+            digest, identity = _fingerprint_file(library)
+            if digest != expected_sha256 or (
+                child is not None and not _has_mapped_artifact(child, library, identity)
+            ):
+                raise RuntimeObservationError("Direct GGUF chat requires the pinned runtime libraries")
+
+    @staticmethod
+    def _verify_direct_template(path: Path, identity: tuple[int, ...]) -> None:
+        try:
+            digest = chat_template_sha256(path)
+        except GGUFReadError as error:
+            raise RuntimeObservationError("Direct GGUF chat requires a readable pinned template") from error
+        if digest != EXPERIMENTAL_TARGET.template_sha256 or _stat_identity(path.stat()) != identity:
+            raise RuntimeObservationError("Direct GGUF chat requires the pinned template")
+
+    def verify_direct_chat(self, artifact_path: Path) -> None:
+        """Validate the fixed direct-mode candidate before Core binds its listener."""
+        pinned = EXPERIMENTAL_TARGET
+        if self._pilot_quarantine.is_set() or not self.supports_prolonged_chat(pinned.content_id):
+            raise RuntimeObservationError("Direct GGUF chat requires the pinned pilot target")
+        self._verify_executable()
+        self._verify_vulkan_plugin()
+        self._verify_direct_libraries()
+        digest, identity = _fingerprint_file(artifact_path)
+        if digest != pinned.content_id or read_architecture_evidence(artifact_path).architecture_raw != pinned.architecture:
+            raise RuntimeObservationError("Direct GGUF chat requires the pinned model content")
+        self._verify_direct_template(artifact_path, identity)
+
     @contextmanager
     def observe(
         self, target: GGUFLoadTarget, *, persistent_chat: bool = False,
         context_size: int | None = None, report: Callable[[str], None] | None = None,
+        prolonged_chat: bool = False,
+        direct_policy: ProlongedChatPolicy | None = None,
     ) -> Iterator[tuple[VerifiedGGUFLoad, ServerLoadDetails]]:
         """Keep the process and its receipt within a single observation scope."""
+        if self._pilot_quarantine.is_set():
+            raise RuntimeObservationError("Owned llama-server slot is quarantined")
+        if direct_policy is not None and (
+            not isinstance(direct_policy, ProlongedChatPolicy) or direct_policy.reasoning_mode != "direct"
+            or not prolonged_chat
+        ):
+            raise RuntimeObservationError("Direct GGUF chat requires its prolonged chat policy")
+        if prolonged_chat and not (
+            persistent_chat and context_size == EXPERIMENTAL_TARGET.slot
+            and self.supports_prolonged_chat(target.content_id)
+            and target.artifact_architecture == EXPERIMENTAL_TARGET.architecture
+            and target.backend == "vulkan" and target.device == EXPERIMENTAL_TARGET.device
+        ):
+            raise RuntimeObservationError("Observed GGUF pilot identity does not match")
         if (
             target.executable_path != self.capability.executable_path
             or target.runtime_name != self.capability.name
@@ -943,6 +1047,9 @@ class LlamaServerLoadObserver:
         artifact_digest, artifact_identity = _fingerprint_file(target.artifact_path)
         if artifact_digest != target.content_id:
             raise RuntimeObservationError("GGUF bytes do not match the observation content_id")
+        if direct_policy is not None:
+            self._verify_direct_template(target.artifact_path, artifact_identity)
+            self._verify_direct_libraries()
         if context_size is not None:
             policy = self.chat_context_policy(target.artifact_path) if persistent_chat else None
             if policy is None:
@@ -975,6 +1082,8 @@ class LlamaServerLoadObserver:
             )
             active = True
             stopped = False
+            child = _PROC_ROOT / str(process.pid)
+            birth = None
             stop_lock = threading.Lock()
 
             def stop_owned() -> None:
@@ -983,8 +1092,15 @@ class LlamaServerLoadObserver:
                     active = False
                     if not stopped:
                         try:
-                            _stop_server(process)
+                            if prolonged_chat:
+                                _stop_server(process, pilot_birth=birth or "unverified")
+                                if _server_listeners(self._port):
+                                    raise RuntimeObservationError("Observed GGUF pilot port was not released")
+                            else:
+                                _stop_server(process)
                         except BaseException:
+                            if prolonged_chat:
+                                self.quarantine_prolonged_chat()
                             generation_diagnostics.cleanup(succeeded=False)
                             raise
                         stopped = True
@@ -1010,6 +1126,8 @@ class LlamaServerLoadObserver:
 
             ready = False
             try:
+                if prolonged_chat:
+                    birth = _process_birth(child)
                 details = self._await_load(
                     process, args, log.fileno(), token, started, target, artifact_identity,
                     context_size=context_size,
@@ -1021,30 +1139,100 @@ class LlamaServerLoadObserver:
                         raise RuntimeContextMismatchError(context_size, details.context_tokens)
                 if persistent_chat and observed_chat_max_tokens(details.context_tokens) < OBSERVED_CHAT_DEFAULT_TOKENS:
                     raise RuntimeContextLimitError("Observed slot cannot support the default chat generation limit")
+                if prolonged_chat and (
+                    details.offload is None or details.offload.placement is not OffloadPlacement.COMPLETE
+                    or details.offload.offloaded_layers != EXPERIMENTAL_TARGET.layers
+                    or details.offload.total_layers != EXPERIMENTAL_TARGET.layers
+                ):
+                    raise RuntimeObservationError("Observed GGUF pilot requires verified full offload")
                 self._verify_executable()
                 if _stat_identity(target.artifact_path.stat()) != artifact_identity:
                     raise RuntimeObservationError("GGUF file changed during llama-server load")
+                if direct_policy is not None:
+                    self._verify_direct_libraries(child)
                 generation_lock = threading.Lock()
                 attempted = False
-                child = _PROC_ROOT / str(process.pid)
                 if vulkan and report is not None:
                     report(f"Vulkan load pid={process.pid}")
 
                 def verify_bound_process() -> None:
                     if (
                         not active or not process_running()
+                        or (prolonged_chat and _process_birth(child) != birth)
                         or not _verify_listener(child, self._port, args, self._fingerprint[1])
                         or not _has_mapped_artifact(child, target.artifact_path, artifact_identity)
                     ):
                         raise RuntimeObservationError("Observed server is no longer bound to the GGUF")
+                    if direct_policy is not None:
+                        self._verify_direct_libraries(child)
                     if vulkan:
                         self._verify_vulkan_process(child, target)
+                        if prolonged_chat:
+                            assert self.vulkan_device is not None
+                            expected = self.vulkan_device.physical_identity
+                            assert expected is not None
+                            unverified = dataclass_replace(
+                                self.vulkan_device, physical_identity=PhysicalDeviceIdentity(pci_bdf=expected.pci_bdf),
+                            )
+                            if verify_device_pci_identity(unverified).physical_identity != expected:
+                                raise RuntimeObservationError("Observed server physical device changed or is unverified")
 
-                def refresh_chat(current: VerifiedGGUFLoad) -> VerifiedGGUFLoad:
+                def verify_pilot_fresh(operation: ProlongedTurn) -> None:
+                    operation.check()
+                    verify_bound_process()
+                    with stop_lock:
+                        operation.check()
+                        if not active:
+                            raise RuntimeObservationError("Observed server is closing")
+                        fd = os.dup(log.fileno())
+                    try:
+                        if _vulkan_server_offload(_read_server_log(fd, token), target) != details.offload:
+                            raise RuntimeObservationError("Observed server Vulkan load evidence changed")
+                    finally:
+                        os.close(fd)
+                    self._verify_executable()
+                    if _fingerprint_file(target.artifact_path) != (target.content_id, artifact_identity):
+                        raise RuntimeObservationError("GGUF file changed after observation")
+                    operation.check()
+                    conn = http.client.HTTPConnection(_SERVER_HOST, self._port, timeout=2.0)
+                    response = None
+                    try:
+                        conn.connect()
+                        verify_bound_process()
+                        operation.check()
+                        conn.request("GET", "/health", headers={"Authorization": "Bearer " + token})
+                        response = conn.getresponse()
+                        body = response.read(4097)
+                        if response.status != 200 or len(body) > 4096 or not _healthy_body(body):
+                            raise RuntimeObservationError("Could not renew observed GGUF load evidence")
+                    finally:
+                        with ExitStack() as cleanup:
+                            cleanup.callback(conn.close)
+                            if response is not None:
+                                cleanup.callback(response.close)
+                    verify_bound_process()
+                    self._verify_executable()
+                    if _stat_identity(target.artifact_path.stat()) != artifact_identity:
+                        raise RuntimeObservationError("GGUF file changed after verification")
+                    operation.check()
+
+                def renew_pilot(operation: ProlongedTurn) -> VerifiedGGUFLoad:
+                    # Independent of generation_lock. It cannot extend or
+                    # replace the session receipt after this operation.
+                    verify_pilot_fresh(operation)
+                    return issue_receipt(operation)
+
+                def refresh_chat(current: VerifiedGGUFLoad, operation: ProlongedTurn | None = None) -> VerifiedGGUFLoad:
                     nonlocal receipt
                     with generation_lock:
                         if current is not receipt or current._process_id != os.getpid():
                             raise RuntimeObservationError("GGUF server observation has been superseded")
+                        if operation is not None:
+                            if not prolonged_chat:
+                                raise RuntimeObservationError("Observed GGUF pilot was not admitted")
+                            verify_pilot_fresh(operation)
+                            receipt = issue_receipt()
+                            return receipt
                         verify_bound_process()
                         if vulkan and _vulkan_server_offload(
                             _read_server_log(log.fileno(), token), target,
@@ -1072,20 +1260,32 @@ class LlamaServerLoadObserver:
 
                 def complete(
                     current: VerifiedGGUFLoad, prompt: str | ChatMessages, limit: int | None, timeout: float,
-                ) -> tuple[bool, dict[str, object]]:
+                    *, operation: ProlongedTurn | None = None,
+                ) -> tuple[bool, dict[str, object] | tuple[dict[str, object], VerifiedGGUFLoad]]:
                     nonlocal attempted
                     with generation_lock:
+                        if operation is not None and not prolonged_chat:
+                            raise RuntimeObservationError("Observed GGUF pilot was not admitted")
+                        if direct_policy is not None and limit is not None and (
+                            operation is None or not 1 <= limit <= direct_policy.max_tokens
+                        ):
+                            raise RuntimeObservationError("Direct GGUF chat requires its authorized turn budget")
                         if not persistent_chat:
                             if attempted:
                                 raise RuntimeObservationError("Observed server already received a generation attempt")
                             attempted = True
 
-                        def verify_server(*, check_final_age: bool = False) -> None:
+                        def verify_server(*, check_final_age: bool = False,
+                                          evidence: VerifiedGGUFLoad = current) -> None:
                             try:
-                                current.evidence_for(target)
+                                if operation is not None:
+                                    operation.check()
+                                evidence.evidence_for(target)
                                 verify_bound_process()
                                 if check_final_age:
-                                    current._require_fresh()
+                                    evidence._require_fresh()
+                                if operation is not None:
+                                    operation.check()
                             except (RuntimeObservationError, OSError):
                                 if active:
                                     generation_diagnostics.failure("verification", "verification_failed")
@@ -1103,12 +1303,20 @@ class LlamaServerLoadObserver:
                         def post(
                             endpoint: str, request: dict[str, object], *, request_timeout: float = timeout,
                             generation: bool = True,
-                        ) -> dict[str, object]:
-                            verify_server()
+                        ) -> dict[str, object] | tuple[dict[str, object], VerifiedGGUFLoad]:
                             phase = "generation" if generation else "count"
                             deadline = None
+                            if operation is not None:
+                                phase_started = time.monotonic()
+                                ends_at = (
+                                    operation.begin_exchange(current, lambda: renew_pilot(operation))
+                                    if generation else operation.begin_count()
+                                )
+                                request_timeout = ends_at - phase_started
+                                deadline = _GenerationHTTPDeadline(request_timeout, ends_at=ends_at)
+                            verify_server()
                             if (
-                                persistent_chat and generation
+                                operation is None and persistent_chat and generation
                                 and self.chat_generation_timeout_seconds > OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS
                             ):
                                 request_timeout = self.chat_generation_timeout_seconds
@@ -1125,9 +1333,11 @@ class LlamaServerLoadObserver:
                                 if deadline is not None:
                                     connected = conn.sock
                                     deadline.arm(connected)
+                                    if operation is not None:
+                                        operation.bind_socket(deadline.interrupt)
                                 verifying = True
                                 verify_server()
-                                if deadline is not None:
+                                if deadline is not None and operation is None:
                                     require_generation_window(deadline.ends_at, request_timeout)
                                 verifying = False
                                 measure_vulkan = generation and vulkan and report is not None
@@ -1137,6 +1347,8 @@ class LlamaServerLoadObserver:
                                 before = time.monotonic()
                                 if deadline is not None:
                                     connected.settimeout(deadline.remaining())
+                                if operation is not None:
+                                    operation.check()
                                 conn.request(
                                     "POST", endpoint, body=json.dumps(request),
                                     headers={
@@ -1158,15 +1370,26 @@ class LlamaServerLoadObserver:
                                     if context_error:
                                         verifying = True
                                         verify_server()
-                                        generation_diagnostics.reject_context(phase, http_status=400, **fields)
+                                        generation_diagnostics.reject_context(
+                                            phase, http_status=400,
+                                            restriction=Restriction.RUNTIME_CONTEXT, **fields,
+                                        )
                                         raise RuntimeContextLimitError("The conversation exceeds the model context")
                                     generation_diagnostics.failure(
                                         phase, "runtime_http_error", http_status=response.status, **fields,
                                     )
                                     raise RuntimeObservationError(f"Observed llama-server returned HTTP {response.status}")
                                 body = response.read((1 << 20) + 1)
+                                if operation is not None:
+                                    after_body = time.monotonic()
                                 if deadline is not None:
                                     deadline.finish()
+                                if operation is not None:
+                                    if generation:
+                                        operation.begin_final(after_body)
+                                    generation_diagnostics.event(
+                                        phase, "completed", phase_ms=(after_body - phase_started) * 1000,
+                                    )
                                 if measure_vulkan:
                                     after = time.monotonic()
                                     after_counters = _drm_compute_counters(child, target)
@@ -1185,7 +1408,18 @@ class LlamaServerLoadObserver:
                                     generation_diagnostics.failure(phase, "response_shape_invalid", **fields)
                                     raise RuntimeObservationError("Observed llama-server returned an invalid completion")
                                 verifying = True
-                                verify_server(check_final_age=deadline is not None)
+                                if operation is not None and generation:
+                                    # The session checks that this exact receipt is
+                                    # still current at atomic publication.
+                                    final = operation.evidence(final=True)
+                                    verify_server(check_final_age=True, evidence=final)
+                                    generation_diagnostics.event(
+                                        "verification", "completed",
+                                        phase_ms=(time.monotonic() - after_body) * 1000,
+                                    )
+                                    return payload, final
+                                else:
+                                    verify_server(check_final_age=deadline is not None)
                                 return payload
                             except TimeoutError:
                                 if not verifying and active:
@@ -1219,6 +1453,8 @@ class LlamaServerLoadObserver:
                                     generation_diagnostics.failure(phase, "internal_error", **fields)
                                 raise
                             finally:
+                                if operation is not None:
+                                    operation.bind_socket(None)
                                 try:
                                     if deadline is None:
                                         conn.close()
@@ -1244,7 +1480,11 @@ class LlamaServerLoadObserver:
                             # and keeps llama-server from prefilling the last saved assistant message.
                             messages = prompt + ({"role": "user", "content": ""},) if limit is None else prompt
                             output_budget = 1 if limit is None else limit
-                            chat_request = {"messages": messages, "max_tokens": output_budget, "stream": False}
+                            chat_request: dict[str, object] = {
+                                "messages": messages, "max_tokens": output_budget, "stream": False,
+                            }
+                            if direct_policy is not None:
+                                chat_request["chat_template_kwargs"] = {"enable_thinking": False}
                             token_count = post(
                                 "/v1/chat/completions/input_tokens", chat_request, request_timeout=5.0,
                                 generation=False,
@@ -1254,8 +1494,15 @@ class LlamaServerLoadObserver:
                                 generation_diagnostics.failure("count", reason, timeout_seconds=5.0, max_tokens=limit)
                                 raise RuntimeObservationError("Observed llama-server returned an invalid context size")
                             context_tokens = details.context_tokens or OBSERVED_CHAT_DEFAULT_CONTEXT
-                            if token_count + output_budget > context_tokens - _SERVER_CHAT_CONTEXT_RESERVE:
-                                generation_diagnostics.reject_context(timeout_seconds=5.0, max_tokens=limit)
+                            input_ceiling = context_tokens - _SERVER_CHAT_CONTEXT_RESERVE
+                            if token_count + output_budget > input_ceiling:
+                                restriction = (
+                                    Restriction.CONTEXT_INPUT if token_count > input_ceiling
+                                    else Restriction.CONTEXT_RESERVE
+                                )
+                                generation_diagnostics.reject_context(
+                                    timeout_seconds=5.0, max_tokens=limit, restriction=restriction,
+                                )
                                 raise RuntimeContextLimitError("The conversation exceeds the model context")
                             if limit is None:
                                 return True, {}
@@ -1269,7 +1516,7 @@ class LlamaServerLoadObserver:
                             })
                         return False, post("/completion", {"prompt": prompt, "n_predict": limit, "stream": False})
 
-                def issue_receipt() -> VerifiedGGUFLoad:
+                def issue_receipt(scoped: ProlongedTurn | None = None) -> VerifiedGGUFLoad:
                     evidence = RuntimeArtifactEvidence(
                         runtime_identity=target.executable_path,
                         runtime_version=target.runtime_version,
@@ -1287,7 +1534,10 @@ class LlamaServerLoadObserver:
                     issued = VerifiedGGUFLoad(
                         target, self._fingerprint[0], artifact_identity,
                         self._fingerprint[1], evidence, _issuer=_GGUF_OBSERVATION_ISSUER,
-                        _still_active=lambda: active and process_running() and receipt is issued,
+                        direct_policy=direct_policy,
+                        _still_active=lambda: active and process_running() and (
+                            scoped.controls(issued) if scoped is not None else receipt is issued
+                        ),
                         _complete=complete,
                         _refresh_chat=refresh_chat if persistent_chat else None,
                     )
@@ -1590,15 +1840,25 @@ def _server_group_alive(pid: int) -> bool:
     return False
 
 
-def _stop_server(process: subprocess.Popen) -> None:
+def _process_birth(child: Path) -> str:
+    fields = (child / "stat").read_text().rsplit(")", 1)[-1].split()
+    if len(fields) <= 19 or not fields[19].isdecimal():
+        raise RuntimeObservationError("Owned llama-server process birth is unverified")
+    return fields[19]
+
+
+def _stop_server(process: subprocess.Popen, *, pilot_birth: str | None = None) -> None:
     # The launcher created a new session. Only signal that session's group.
     for signum, grace in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 3.0)):
         if process.poll() is not None and not _server_group_alive(process.pid):
             return
         try:
+            if pilot_birth is not None and _process_birth(_PROC_ROOT / str(process.pid)) != pilot_birth:
+                raise RuntimeObservationError("Owned llama-server process birth changed before cleanup")
             os.killpg(process.pid, signum)
-        except ProcessLookupError:
-            pass
+        except (FileNotFoundError, ProcessLookupError):
+            if pilot_birth is not None and _server_group_alive(process.pid):
+                raise RuntimeObservationError("Owned llama-server group could not be verified before cleanup") from None
         deadline = time.monotonic() + grace
         try:
             process.wait(timeout=grace)

@@ -122,6 +122,7 @@ import ipaddress
 import json
 import logging
 import re
+import select
 import signal
 import threading
 import time
@@ -133,11 +134,15 @@ from pathlib import Path
 from typing import Any
 
 from . import _generation_diagnostics as generation_diagnostics
+from ._generation_diagnostics import Restriction
+from ._prolonged_chat import EGRESS, EXPERIMENTAL_TARGET, OPERATION_SECONDS, ProlongedChatPolicy, ProlongedTurn
 from .chat import (
+    DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
     ChatContextLimitError, ChatSessionClosedError, ChatSessionConfigError, ChatSessionError,
     ChatTokenLimitError, ChatTurn, ChatTurnInterrupted, ObservedLlamaServerChatSession,
     OpenVINOChatTurnCancelled,
     OpenVINOChatAuthorizationError, OpenVINOChatSession, observed_chat_messages,
+    validate_observed_chat_max_message_bytes,
 )
 from .evaluate_compatibility import evaluate_model_compatibility, to_admission
 from .evaluation_admission import apply_policy_to_admission
@@ -172,6 +177,7 @@ from .models import ModelSpec
 from .runtimes import RuntimeAvailability
 from .gguf_reader import has_chat_template
 from .runtime_artifact_observer import (
+    _GenerationHTTPDeadline,
     OBSERVED_CHAT_DEFAULT_CONTEXT, OBSERVED_CHAT_MAX_TOKENS,
     GGUFLoadTarget, LlamaServerLoadObserver, RuntimeContextLimitError, RuntimeContextMismatchError,
     RuntimeContextProfileError, RuntimeContextVerificationError,
@@ -651,6 +657,7 @@ class ChatTurnResponseDTO:
 
 _OBSERVED_CHAT_MODE = "observed_gguf"
 _OPENVINO_CHAT_MODE = "openvino"
+_OPENVINO_RESTORED_USER_MAX_MESSAGE_BYTES = 4096
 
 _CHAT_SESSION_ALLOWED_FIELDS = frozenset(
     {"model_id", "quantization", "filename", "device", "artifact_id", "content_id", "mode",
@@ -661,13 +668,22 @@ _CHAT_SESSION_ALLOWED_FIELDS = frozenset(
 class _InitialHistoryError(ValueError):
     """A restoration payload cannot seed complete, ordered turns."""
 
+    def __init__(self, message: str, restriction: Restriction = Restriction.HISTORY_INVALID) -> None:
+        super().__init__(message)
+        self.restriction = restriction
 
-def _parse_initial_history(raw: object, *, openvino: bool = False) -> tuple[ChatTurn, ...]:
+
+def _parse_initial_history(
+    raw: object, *, openvino: bool, max_user_message_bytes: int,
+) -> tuple[ChatTurn, ...]:
     max_messages = 2 * (
         OpenVINOChatSession.max_history_turns if openvino else ObservedLlamaServerChatSession.max_turns - 1
     )
-    if not isinstance(raw, list) or len(raw) % 2 or len(raw) > max_messages:
-        raise _InitialHistoryError("initial_history must contain ordered, complete turns with room for a new turn")
+    history_shape_error = "initial_history must contain ordered, complete turns with room for a new turn"
+    if not isinstance(raw, list) or len(raw) % 2:
+        raise _InitialHistoryError(history_shape_error)
+    if len(raw) > max_messages:
+        raise _InitialHistoryError(history_shape_error, Restriction.HISTORY_TURNS)
 
     messages = []
     for index, message in enumerate(raw):
@@ -681,15 +697,22 @@ def _parse_initial_history(raw: object, *, openvino: bool = False) -> tuple[Chat
             size = len(content.encode("utf-8"))
         except UnicodeEncodeError:
             raise _InitialHistoryError("initial_history content must be valid UTF-8") from None
-        if expected_role == "user" and size > ObservedLlamaServerChatSession.max_message_bytes:
-            raise _InitialHistoryError("initial_history message exceeds the byte limit")
+        if expected_role == "user" and size > max_user_message_bytes:
+            raise _InitialHistoryError(
+                "initial_history message exceeds the byte limit", Restriction.HISTORY_MESSAGE_BYTES,
+            )
         messages.append(content)
     if openvino and sum(map(len, messages)) >= OpenVINOChatSession.max_history_chars:
-        raise _InitialHistoryError("initial_history exceeds the OpenVINO history limit with room for a new prompt")
+        raise _InitialHistoryError(
+            "initial_history exceeds the OpenVINO history limit with room for a new prompt",
+            Restriction.HISTORY_CHARACTERS,
+        )
     return tuple(ChatTurn(user, assistant) for user, assistant in zip(messages[::2], messages[1::2]))
 
 
-def parse_chat_session_request(payload: object) -> ChatSessionRequestDTO:
+def parse_chat_session_request(
+    payload: object, *, observed_chat_max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
+) -> ChatSessionRequestDTO:
     """Validate a chat-session creation payload with run-style strictness."""
     if not isinstance(payload, dict):
         raise ValueError("request body must be a JSON object")
@@ -738,7 +761,12 @@ def parse_chat_session_request(payload: object) -> ChatSessionRequestDTO:
                 raise _InitialHistoryError("OpenVINO restoration requires artifact_id, content_id and explicit device")
         elif mode != _OBSERVED_CHAT_MODE or not artifact_id:
             raise _InitialHistoryError("initial_history requires observed GGUF chat and artifact_id")
-        initial_turns = _parse_initial_history(payload["initial_history"], openvino=mode == _OPENVINO_CHAT_MODE)
+        initial_turns = _parse_initial_history(
+            payload["initial_history"],
+            openvino=mode == _OPENVINO_CHAT_MODE,
+            max_user_message_bytes=(observed_chat_max_message_bytes if mode == _OBSERVED_CHAT_MODE
+                                    else _OPENVINO_RESTORED_USER_MAX_MESSAGE_BYTES),
+        )
     fingerprint = payload.get("device_fingerprint")
     if "device_fingerprint" in payload and (
         mode != _OBSERVED_CHAT_MODE or device == "CPU" or not isinstance(fingerprint, str)
@@ -769,7 +797,13 @@ def parse_chat_session_request(payload: object) -> ChatSessionRequestDTO:
 _CHAT_TURN_ALLOWED_FIELDS = frozenset({"prompt", "operation_id", "max_tokens"})
 
 
-def parse_chat_turn_request(payload: object) -> ChatTurnRequestDTO:
+class _ChatTurnBudgetError(ValueError):
+    """The HTTP turn payload exceeds the supported generation budget range."""
+
+
+def parse_chat_turn_request(
+    payload: object, *, max_allowed_tokens: int = OBSERVED_CHAT_MAX_TOKENS,
+) -> ChatTurnRequestDTO:
     """Validate a chat-turn payload with the same run-style strictness.
 
     A non-empty string prompt is required. The handler validates which
@@ -787,8 +821,8 @@ def parse_chat_turn_request(payload: object) -> ChatTurnRequestDTO:
         raise ValueError("prompt must be a non-empty string")
     operation_id = _parse_chat_operation(payload["operation_id"]) if "operation_id" in payload else None
     max_tokens = payload.get("max_tokens")
-    if "max_tokens" in payload and (type(max_tokens) is not int or not 1 <= max_tokens <= OBSERVED_CHAT_MAX_TOKENS):
-        raise ValueError(f"max_tokens must be an integer between 1 and {OBSERVED_CHAT_MAX_TOKENS}")
+    if "max_tokens" in payload and (type(max_tokens) is not int or not 1 <= max_tokens <= max_allowed_tokens):
+        raise _ChatTurnBudgetError(f"max_tokens must be an integer between 1 and {max_allowed_tokens}")
     return ChatTurnRequestDTO(prompt=prompt, operation_id=operation_id, max_tokens=max_tokens)
 
 
@@ -1455,6 +1489,9 @@ def _make_handler(
     chat_registry: _ChatSessionRegistry | None = None,
     server_load_observer: LlamaServerLoadObserver | None = None,
     observed_content_id: str | None = None,
+    *,
+    observed_chat_max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
+    pilot_policy: ProlongedChatPolicy | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build a handler class with the injected core dependencies."""
     from urllib.parse import urlsplit
@@ -1466,6 +1503,25 @@ def _make_handler(
         sys_version = ""
 
         def _send_json(
+            self, status: int, payload: dict[str, object], *, allow: str | None = None
+        ) -> None:
+            end = getattr(self, "_pilot_response_end", None)
+            if end is None:
+                self._write_json(status, payload, allow=allow)
+                return
+            self.close_connection = True
+            response_window = _GenerationHTTPDeadline(EGRESS, ends_at=min(end, time.monotonic() + EGRESS))
+            try:
+                self.connection.settimeout(response_window.remaining())
+                response_window.arm(self.connection)
+                self._write_json(status, payload, allow=allow)
+                response_window.finish()
+            except OSError:
+                pass
+            finally:
+                response_window.close()
+
+        def _write_json(
             self, status: int, payload: dict[str, object], *, allow: str | None = None
         ) -> None:
             body = _json_bytes(payload)
@@ -1487,6 +1543,7 @@ def _make_handler(
             except ValueError:
                 length = -1
             if length > MAX_REQUEST_BODY_BYTES:
+                generation_diagnostics.reject_validation("http", Restriction.REQUEST_BODY_BYTES, 413)
                 self._send_json(
                     413,
                     _error_body(ERROR_CODE_REQUEST_INVALID, "request body too large"),
@@ -1638,6 +1695,7 @@ def _make_handler(
                 return None
             if length > MAX_REQUEST_BODY_BYTES:
                 self._body_error_sent = True
+                generation_diagnostics.reject_validation("http", Restriction.REQUEST_BODY_BYTES, 413)
                 self._send_json(
                     413, _error_body(ERROR_CODE_REQUEST_INVALID, "request body too large")
                 )
@@ -2138,6 +2196,21 @@ def _make_handler(
                 "backend_preference": "Vulkan", "requested_device_id": vulkan.identifier,
                 "requested_physical_identity": vulkan.physical_identity,
             } if vulkan is not None else {"backend_preference": "CPU"}
+            candidate_policy = (
+                pilot_policy if request.device == EXPERIMENTAL_TARGET.device
+                and request.context_size == EXPERIMENTAL_TARGET.slot else None
+            )
+            direct_policy = (
+                pilot_policy if pilot_policy is not None and pilot_policy.reasoning_mode == "direct" else None
+            )
+            if direct_policy is not None and (
+                candidate_policy is None or request.model_id != EXPERIMENTAL_TARGET.model_id
+            ):
+                self._send_json(422, _error_body(
+                    "CHAT_OBSERVED_UNAVAILABLE", "Direct GGUF chat requires its configured model, device and slot",
+                ))
+                return
+            self._pilot_negotiation = candidate_policy is not None
             if sessions.has_observed_chat():
                 self._send_json(409, _error_body(ERROR_CODE_LOCK_BUSY, "An observed GGUF session already exists"))
                 return
@@ -2153,7 +2226,9 @@ def _make_handler(
             stop_owned = None
             scope = ExitStack()
 
-            def authorize(resolved: ResolvedModelArtifact | None = None) -> VerifiedGGUFLoad:
+            def authorize(
+                resolved: ResolvedModelArtifact | None = None, *, operation: ProlongedTurn | None = None,
+            ) -> VerifiedGGUFLoad:
                 nonlocal receipt, pid, execution_evidence
                 if resolved is None:
                     resolved = resolver.resolve(
@@ -2170,6 +2245,10 @@ def _make_handler(
                     try:
                         if receipt is None:
                             diagnostics = {"report": lambda message: self.log_message("%s", message)} if vulkan else {}
+                            if candidate_policy is not None:
+                                diagnostics["prolonged_chat"] = True
+                            if direct_policy is not None:
+                                diagnostics["direct_policy"] = direct_policy
                             receipt, details = scope.enter_context(observer.observe(
                                 target, persistent_chat=True,
                                 **({"context_size": request.context_size} if request.context_size is not None else {}),
@@ -2183,7 +2262,9 @@ def _make_handler(
                                 pid, target.content_id, details.health,
                             )
                         else:
-                            receipt = receipt.chat_receipt_for(target)
+                            receipt = receipt.chat_receipt_for(target, operation) if operation else receipt.chat_receipt_for(target)
+                        if direct_policy is not None and receipt.direct_policy != direct_policy:
+                            raise RuntimeObservationError("Observed GGUF load has a different rendering policy")
                         return receipt
                     except (RuntimeObservationError, OSError) as error:
                         observation_error = error
@@ -2236,18 +2317,37 @@ def _make_handler(
                 if pid is None or stop_owned is None:
                     raise ExecutePreparationError("Persistent chat has no observed process")
                 if request.context_size is not None and request.initial_turns:
-                    try:
-                        authorized_load.verify_chat_history_fits(observed_chat_messages(request.initial_turns))
-                    except RuntimeContextLimitError:
-                        scope.close()
-                        self._send_json(422, _error_body(
-                            "CHAT_CONTEXT_EXCEEDED", "The saved history exceeds the requested context",
-                        ))
-                        return
+                    with generation_diagnostics.attempt("chat_restore"):
+                        try:
+                            authorized_load.verify_chat_history_fits(
+                                observed_chat_messages(request.initial_turns),
+                                **({"direct_policy": direct_policy} if direct_policy is not None else {}),
+                            )
+                        except RuntimeContextLimitError:
+                            scope.close()
+                            self._send_json(422, _error_body(
+                                "CHAT_CONTEXT_EXCEEDED", "The saved history exceeds the requested context",
+                            ))
+                            return
+                        except ValueError:
+                            # Preserve the preparation-error response for a malformed reply.
+                            raise
+                        except (RuntimeObservationError, OSError):
+                            generation_diagnostics.failure("verification", "verification_failed")
+                            scope.close()
+                            code = "CHAT_VULKAN_LOAD_FAILED" if vulkan is not None else ERROR_CODE_EXECUTION_FAILED
+                            self._send_json(503, _error_body(code, "Observed GGUF chat failed to start"))
+                            return
+                        except Exception:
+                            generation_diagnostics.failure("count", "internal_error")
+                            scope.close()
+                            self._send_json(500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error"))
+                            return
                 release_server = stop_owned
 
                 def release() -> None:
-                    release_server()
+                    if candidate_policy is None:
+                        release_server()
                     scope.close()
 
                 session = ObservedLlamaServerChatSession(
@@ -2255,6 +2355,9 @@ def _make_handler(
                     initial_turns=request.initial_turns or (),
                     context_size=context_tokens if request.context_size is not None else None,
                     generation_timeout_seconds=observer.chat_generation_timeout_seconds,
+                    max_message_bytes=observed_chat_max_message_bytes,
+                    pilot_policy=candidate_policy,
+                    quarantine=observer.quarantine_prolonged_chat if candidate_policy is not None else None,
                 )
             except ModelArtifactResolutionError as error:
                 scope.close()
@@ -2292,7 +2395,8 @@ def _make_handler(
                 return
             except (RuntimeObservationError, OSError) as error:
                 scope.close()
-                self.log_error("Observed GGUF chat startup failed: %r", error)
+                if candidate_policy is None:
+                    self.log_error("Observed GGUF chat startup failed: %r", error)
                 code = "CHAT_VULKAN_LOAD_FAILED" if vulkan is not None else ERROR_CODE_EXECUTION_FAILED
                 self._send_json(503, _error_body(code, "Observed GGUF chat failed to start"))
                 return
@@ -2394,8 +2498,11 @@ def _make_handler(
             if payload is None:
                 return
             try:
-                request = parse_chat_session_request(payload)
+                request = parse_chat_session_request(
+                    payload, observed_chat_max_message_bytes=observed_chat_max_message_bytes,
+                )
             except _InitialHistoryError as error:
+                generation_diagnostics.reject_validation("chat_create", error.restriction, 400)
                 self._send_json(400, _error_body("CHAT_INVALID_HISTORY", str(error)))
                 return
             except ValueError as error:
@@ -2772,7 +2879,8 @@ def _make_handler(
                     if entry.mode == _OBSERVED_CHAT_MODE:
                         sessions.finish_observed_removal(session_id, entry)
                 except Exception as error:
-                    self.log_error("chat session close failed: %r", error)
+                    if not isinstance(entry.session, ObservedLlamaServerChatSession) or entry.session.pilot_policy is None:
+                        self.log_error("chat session close failed: %r", error)
                     if entry.mode == _OBSERVED_CHAT_MODE:
                         self._send_json(503, _error_body("CHAT_CANCEL_UNCONFIRMED", "Owned runtime shutdown was not confirmed"))
                     else:
@@ -2814,7 +2922,8 @@ def _make_handler(
             try:
                 result = entry.session.request_cancel(operation_id)
             except (ChatSessionError, RuntimeObservationError, OSError) as error:
-                self.log_error("Chat cancellation unconfirmed operation=%s: %r", operation_id, error)
+                if not isinstance(entry.session, ObservedLlamaServerChatSession) or entry.session.pilot_policy is None:
+                    self.log_error("Chat cancellation unconfirmed operation=%s: %r", operation_id, error)
                 self._send_json(503, _error_body(
                     "CHAT_CANCEL_UNCONFIRMED", "Cancellation was not confirmed" if openvino
                     else "Owned runtime shutdown was not confirmed",
@@ -2826,7 +2935,8 @@ def _make_handler(
                     "CHAT_OPERATION_NOT_ACTIVE", "The indicated operation is not active", operation_status=result,
                 ))
                 return
-            self.log_message("Chat cancel operation=%s mode=%s status=%s", operation_id, entry.mode, result)
+            if not isinstance(entry.session, ObservedLlamaServerChatSession) or entry.session.pilot_policy is None:
+                self.log_message("Chat cancel operation=%s mode=%s status=%s", operation_id, entry.mode, result)
             self._send_json(200 if result == "cancelled" else 202, {
                 "operation_id": operation_id,
                 "status": result,
@@ -2862,13 +2972,27 @@ def _make_handler(
             payload = self._read_json_body()
             if payload is None:
                 return
+            candidate = sessions.get(session_id) if pilot_policy is not None else None
+            opted = (
+                candidate.session.pilot_policy
+                if candidate is not None and isinstance(candidate.session, ObservedLlamaServerChatSession)
+                else None
+            )
             try:
-                request = parse_chat_turn_request(payload)
+                if opted is None:
+                    request = parse_chat_turn_request(payload)
+                else:
+                    request = parse_chat_turn_request(payload, max_allowed_tokens=opted.max_tokens)
+                    if request.operation_id is None:
+                        raise ValueError("Observed GGUF pilot requires a canonical UUID v4 operation_id")
             except ValueError as error:
+                if isinstance(error, _ChatTurnBudgetError):
+                    generation_diagnostics.reject_validation("chat", Restriction.GENERATION_BUDGET, 400)
                 self._send_json(
                     400, _error_body(ERROR_CODE_REQUEST_INVALID, str(error))
                 )
                 return
+            pilot_started = time.monotonic() if opted is not None else None
             try:
                 entry = sessions.begin_turn(session_id)
             except _ChatRegistryClosing:
@@ -2890,9 +3014,23 @@ def _make_handler(
             with generation_diagnostics.attempt("chat" if observed else None):
                 try:
                     if entry.mode == _OBSERVED_CHAT_MODE:
-                        turn = entry.session.send(
-                            request.prompt, operation_id=request.operation_id, max_tokens=request.max_tokens,
+                        actual_pilot = (
+                            entry.session.pilot_policy
+                            if isinstance(entry.session, ObservedLlamaServerChatSession) else None
                         )
+                        if actual_pilot is not None and (entry is not candidate or opted is not actual_pilot):
+                            self._send_json(400, _error_body(ERROR_CODE_REQUEST_INVALID, "Observed chat policy changed"))
+                            return
+                        if opted is not None and entry is candidate and entry.session.pilot_policy is opted:
+                            self._pilot_response_end = pilot_started + OPERATION_SECONDS
+                            turn = entry.session.send(
+                                request.prompt, operation_id=request.operation_id, max_tokens=request.max_tokens,
+                                started=pilot_started, disconnected=self._pilot_client_disconnected,
+                            )
+                        else:
+                            turn = entry.session.send(
+                                request.prompt, operation_id=request.operation_id, max_tokens=request.max_tokens,
+                            )
                     elif entry.mode == _OPENVINO_CHAT_MODE:
                         if request.operation_id is not None and not entry.openvino_cancel_supported:
                             self._send_json(400, _error_body(
@@ -2922,6 +3060,8 @@ def _make_handler(
                     self._send_json(409, _error_body("CHAT_TURN_INTERRUPTED", str(error)))
                     return
                 except ChatTokenLimitError as error:
+                    route = "chat_openvino" if entry.mode == _OPENVINO_CHAT_MODE else "chat"
+                    generation_diagnostics.reject_validation(route, Restriction.GENERATION_BUDGET, 400)
                     self._send_json(400, _error_body("CHAT_INVALID_TOKEN_LIMIT", str(error)))
                     return
                 except ChatSessionConfigError as error:
@@ -2943,7 +3083,11 @@ def _make_handler(
                         )
                     return
                 except ChatContextLimitError as error:
-                    generation_diagnostics.reject_context()
+                    if error.restriction is None:
+                        generation_diagnostics.reject_context()
+                    else:
+                        route = "chat_openvino" if entry.mode == _OPENVINO_CHAT_MODE else "chat"
+                        generation_diagnostics.reject_validation(route, error.restriction, 422)
                     self._send_json(422, _error_body("CHAT_CONTEXT_EXCEEDED", str(error)))
                     return
                 except ExecuteAdmissionDeniedError as error:
@@ -3012,6 +3156,18 @@ def _make_handler(
                 )
             self._send_json(200, response)
 
+        def _pilot_client_disconnected(self) -> bool:
+            connection = getattr(self, "connection", None)
+            if connection is None:
+                return False
+            probe = select.poll()
+            disconnected = select.POLLERR | select.POLLHUP | select.POLLNVAL | getattr(select, "POLLRDHUP", 0)
+            try:
+                probe.register(connection, disconnected)
+                return any(events & disconnected for _, events in probe.poll(0))
+            except (OSError, ValueError):
+                return True
+
         def do_POST(self) -> None:  # noqa: N802 (http.server naming)
             try:
                 path = urlsplit(self.path).path
@@ -3041,7 +3197,10 @@ def _make_handler(
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as error:  # never leak details to the client
-                self.log_error("internal error handling %s: %r", self.path, error)
+                if getattr(self, "_pilot_negotiation", False) or getattr(self, "_pilot_response_end", None) is not None:
+                    self.log_error("Observed GGUF pilot request failed")
+                else:
+                    self.log_error("internal error handling %s: %r", self.path, error)
                 try:
                     self._send_json(
                         500, _error_body(ERROR_CODE_INTERNAL_ERROR, "internal server error")
@@ -3415,6 +3574,8 @@ def build_server(
     chat_registry: _ChatSessionRegistry | None = None,
     server_load_observer: LlamaServerLoadObserver | None = None,
     observed_content_id: str | None = None,
+    observed_chat_max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
+    pilot_policy: ProlongedChatPolicy | None = None,
 ) -> ThreadingHTTPServer:
     """Build the API server (not yet serving).
 
@@ -3431,16 +3592,43 @@ def build_server(
     """
     if observed_content_id is not None and server_load_observer is None:
         raise APIConfigurationError("Observed content_id requires a llama-server observer")
+    if pilot_policy is not None and (
+        not isinstance(pilot_policy, ProlongedChatPolicy) or server_load_observer is None
+        or not server_load_observer.supports_prolonged_chat(observed_content_id)
+    ):
+        raise APIConfigurationError("Observed GGUF pilot requires its pinned runtime, model and physical device")
+    try:
+        validate_observed_chat_max_message_bytes(observed_chat_max_message_bytes)
+    except ValueError as error:
+        raise APIConfigurationError(str(error)) from error
+    if observed_chat_max_message_bytes != DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES and (
+        server_load_observer is None or observed_content_id is None
+    ):
+        raise APIConfigurationError("An expanded message limit requires configured observed GGUF chat")
     if server_load_observer is not None and port == server_load_observer.capability.server_port:
         raise APIConfigurationError("Core and the observed llama-server require different ports")
     resolved_host = _validate_loopback_host(host)
     specs = tuple(catalog) if catalog is not None else get_catalog()
     store = model_store if model_store is not None else ModelStore()
+    if pilot_policy is not None and pilot_policy.reasoning_mode == "direct":
+        assert server_load_observer is not None
+        pinned = EXPERIMENTAL_TARGET
+        try:
+            resolved = ModelArtifactResolver(store, models=specs).resolve(
+                pinned.model_id, content_id=pinned.content_id,
+            )
+            if resolved.path is None or resolved.model.model_id != pinned.model_id:
+                raise RuntimeObservationError("Direct GGUF chat requires the pinned local artifact")
+            server_load_observer.verify_direct_chat(resolved.path)
+        except (ModelArtifactResolutionError, RuntimeObservationError, OSError, ValueError) as error:
+            raise APIConfigurationError("Direct GGUF chat requires its verified local model and runtime") from error
     if chat_registry is None:
         chat_registry = _ChatSessionRegistry()
     handler = _make_handler(
         specs, store, get_version(), threading.Lock(),
         chat_dependencies, chat_registry, server_load_observer, observed_content_id,
+        observed_chat_max_message_bytes=observed_chat_max_message_bytes,
+        pilot_policy=pilot_policy,
     )
     return _APIServer((resolved_host, port), handler, chat_registry=chat_registry)
 
@@ -3454,12 +3642,16 @@ def serve(
     chat_dependencies: ChatDependencies | None = None,
     server_load_observer: LlamaServerLoadObserver | None = None,
     observed_content_id: str | None = None,
+    observed_chat_max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
+    pilot_policy: ProlongedChatPolicy | None = None,
 ) -> int:
     """Run the API server until interrupted. Returns a process exit code."""
     server = build_server(
         host, port, catalog=catalog, model_store=model_store,
         chat_dependencies=chat_dependencies,
         server_load_observer=server_load_observer, observed_content_id=observed_content_id,
+        observed_chat_max_message_bytes=observed_chat_max_message_bytes,
+        pilot_policy=pilot_policy,
     )
     bound_host, bound_port = server.server_address[:2]
     print(f"CastleArq API listening on http://{bound_host}:{bound_port}")

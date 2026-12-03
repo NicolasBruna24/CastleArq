@@ -1,5 +1,58 @@
 # CastleArq Core changelog
 
+## 0.8.0
+
+Source candidate with frozen functional scope. Legacy remains the default.
+The Debian target is `castlearq-core 0.8.0-1` with distribution `UNRELEASED`.
+
+### Observed GGUF chat
+
+- Local diagnostics distinguish message UTF-8 bytes, the HTTP request body,
+  confirmed turn and operation-ID limits, invalid or oversized restored
+  history, rendered input tokens, the generation reserve, a runtime context
+  rejection and an unavailable token count. Public response contracts are
+  preserved in the validated scope.
+- The default remains 4096 UTF-8 bytes per user message. An observed GGUF
+  instance can opt into up to 65536 bytes for new and restored user messages.
+  The transport and rendered-context guards still apply independently.
+
+### Experimental opt-ins
+
+- The prolonged generation pilot configures a ceiling from 1023 to 2048
+  tokens and a 240-second operation deadline. The generation exchange is
+  bounded to 175 seconds. Each operation requires a canonical UUID v4.
+  A 120-second receipt can have at most one successor issued after fresh
+  verification. Revocation is independent of the generation worker,
+  confirmation is atomic, and unconfirmed cleanup can quarantine the owned
+  runtime slot.
+- `model_default` preserves template behavior. `direct` sends the JSON boolean
+  `enable_thinking=false` using identical rendering options for counting and
+  generation. The session policy is immutable. The pilot requires the pinned
+  Qwen 3.8 27B Q4_K_M, llama.cpp build 10666, Vulkan0 on the verified Intel Arc
+  Pro B70 and an explicit 16384-token slot. `direct` also verifies the pinned
+  template and parser/render libraries.
+- OpenVINO, point inference and routes outside the pilot retain the previous
+  contracts. See the [configuration and eligibility guide](docs/http-api.md#observed-gguf-chat-configuration).
+
+### Known limitations
+
+- **BUG-002 remains open.** The model can exhaust the budget without visible
+  text. Core rejects the result. `direct` mitigated this symptom in two
+  synthetic Python tasks, with results scoped to those prompts and the
+  verified combination.
+- Coding quality depends on the model and task. One refactoring passed 6/6
+  isolated checks. The generated-code sample in CA-M02.11 Cierre-04 passed
+  syntax and signature checks. Its functional quality remains undetermined.
+  The manual 7/7 control verified the evaluator's restricted f-string support.
+- CA-M02.11 retained partial traceability after a host restart. Five generation
+  submissions were verified and three additional possible submissions were
+  reserved conservatively against the campaign limit.
+- The local HTTP interface has no streaming, OpenAI-compatible API, validated
+  Cline or Continue integration, or automatic conversation compaction.
+  Experimental eligibility is limited to the pinned profile. Admission and
+  verification can add substantial latency. Renewal preserves authorization
+  while valid and a generation can still time out.
+
 ## 0.7.1
 
 Maintenance acceptance status is `RELEASE_READY_WITH_KNOWN_LIMITATIONS`.

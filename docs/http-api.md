@@ -11,7 +11,7 @@ Run `castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE"`. The c
 | `POST /v1/openvino/infer` | OpenVINO point inference. Send `model_id`, `artifact_id`, `content_id`, `device: "CPU"`, `prompt` and optional `max_tokens` up to 2048 |
 | `POST /v1/chat/sessions` | Opens an admitted session and returns 201 with `session_id`, capabilities and applicable context limits |
 | `GET /v1/chat/sessions/{id}` | Reads session status and confirmed turn count where available |
-| `POST /v1/chat/sessions/{id}/turns` | Sends `prompt` and optional `max_tokens`. For cancellation, send a fresh UUID as `operation_id`. Success returns the response and confirmed turn count, with metrics when available |
+| `POST /v1/chat/sessions/{id}/turns` | Sends `prompt` and optional `max_tokens`. A fresh canonical UUID v4 in `operation_id` identifies a cancellable turn and is required in the experimental GGUF pilot. Success returns the response and confirmed turn count, with metrics when available |
 | `POST /v1/chat/sessions/{id}/cancel` | Send only the active `operation_id` where cancellation is supported. 202 is pending. 200 with `status: "cancelled"` is terminal |
 | `DELETE /v1/chat/sessions/{id}` | Closes the session and releases its resources. Success returns 204, then lookup returns 404 |
 
@@ -35,6 +35,91 @@ Start the observed server profile as shown in the [quick start](../README.md#qui
 Send that object to `POST /v1/chat/sessions`, then send a turn to the returned session ID with `{"prompt":"Reply with only CASTILLO.","max_tokens":32,"operation_id":"4a8f318b-aff1-4dda-a493-045e43667601"}`. Close with DELETE when done. For Vulkan, configure `--observed-vulkan DEVICE PCI ICD PLUGIN_SHA256` on `serve`, use the exact inventory device and supply its `device_fingerprint`. For OpenVINO CPU, use `"mode": "openvino"` and `"device": "CPU"` with matching IR identifiers, and omit `context_size`. The [compatibility guide](runtime-compatibility.md) lists the supported profiles.
 
 For restoration, open a new admitted session with matching identity and `initial_history` as alternating complete `{"role":"user","content":"…"}` and `{"role":"assistant","content":"…"}` messages. Vulkan restoration requires the original device fingerprint. Close the prior GGUF session via DELETE before reopening. GGUF cancellation stops the owned runtime with a grace period and requires a new session. OpenVINO CPU cancellation is cooperative. A cancelled turn does not become confirmed history.
+
+## Observed GGUF chat configuration
+
+With the ordinary observed GGUF server arguments and no opt-ins, chat uses
+the Legacy message limit of 4096 UTF-8 bytes, the existing 45-second generation
+socket timeout and the model's normal rendering. The Legacy policy ceiling is
+1022 tokens. The effective session ceiling may be lower. Run the
+following with the path and hashes of an eligible local CPU profile.
+
+```bash
+castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE" \
+  --llama-server "$RUNTIME_DIR/llama-server" --llama-server-sha256 "$SERVER_SHA" \
+  --observed-content-id "$CONTENT_ID"
+```
+
+| `serve` argument | Contract |
+| --- | --- |
+| `--observed-chat-max-message-bytes N` | Independent of the temporal pilot. For configured observed GGUF chat, accepts 4096 through 65536 UTF-8 bytes per new or restored user message. The whole HTTP body limit of 1 MiB, history limits and the context guard still apply. |
+| `--observed-chat-max-generation-tokens N` | Experimental pilot ceiling from 1023 through 2048. Requires the operation deadline option. `generation_limits.max_tokens` reports the ceiling for the open session. A turn can request a smaller `max_tokens`. The default output allowance remains 32 tokens. |
+| `--observed-chat-operation-timeout-seconds 240` | Experimental absolute operation deadline. Requires the generation ceiling option. The generation exchange can use at most 175 seconds. The older `--observed-chat-generation-timeout-seconds` option is incompatible with the pilot pair. |
+| `--observed-chat-reasoning-mode {model_default,direct}` | `model_default` preserves prior rendering and can be used with or without the pilot. Experimental `direct` requires both pilot options. It sets the JSON boolean `chat_template_kwargs.enable_thinking=false` internally for counting and generation. |
+
+The pilot's rendering mode and configured ceiling are fixed when the session
+opens. Turn requests supply a fresh canonical UUID v4 and can select their own
+budget. The HTTP client cannot select the rendering mode or supply template options.
+Both modes count the fully rendered input `T`, including history, and require
+`T + G + 1 <= C`, where `G` is the requested generation budget and `C` the
+verified context. Restoring a history applies the same configuration and
+counts it before accepting the session. A valid turn is published atomically.
+Receipts last 120 seconds. A fresh verification may issue one successor within
+the original operation deadline. Cancellation, revocation and cleanup still
+apply, with quarantine if cleanup cannot be confirmed.
+
+### Experimental eligibility
+
+The accredited combination uses an existing managed Qwen 3.8 27B Q4_K_M GGUF
+(`qwen3.8-27b`, architecture `qwen35`) with llama.cpp build 10666, commit
+`4e97ac86e`. The profile requires Vulkan0 on Intel Arc Pro B70 with verified
+PCI `0000:03:00.0` (`8086:e223`), 66/66 layers offloaded, a chat template and an
+explicit verified context slot of 16384. `direct` checks the exact embedded
+template and the required parser/render libraries as well. The ordinary
+support profiles have their own eligibility and do not inherit accreditation
+for this pilot. [Ordinary compatibility profiles](runtime-compatibility.md)
+
+| Pinned identity | SHA-256 |
+| --- | --- |
+| GGUF content ID | `e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520` |
+| `llama-server` | `94befc7795b2b13aefe1d266c7fd7957f8cf20e99f2fedd77c5d344be4e92769` |
+| Vulkan plugin | `139111bedc364f68202bc422561aa44db9a8b446558ac7afd54958b158def27b` |
+| Embedded template (`direct`) | `c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041` |
+| `libllama-server-impl.so` (`direct`) | `7a46f2c81d04da04c3ebedd579516533e5054b9b93d21e8f16608889888b1043` |
+| `libllama-common.so.0.3.0` (`direct`) | `fd18dc070a05ed6f529cf050f35e0f5f6ad85b84385480b25fd3776418188b48` |
+
+For example, set the path variables to your existing eligible installation and
+use the pinned hashes above for `SERVER_SHA`, `CONTENT_ID` and
+`VULKAN_PLUGIN_SHA`. Core and its observed runtime need separate free ports
+(8000 and 8080 in this example).
+
+```bash
+CASTLEARQ_CHAT_CONTEXT_MAX=16384 castlearq serve \
+  --host 127.0.0.1 --port 8000 --model-store "$STORE" \
+  --llama-server "$RUNTIME_DIR/llama-server" --llama-server-sha256 "$SERVER_SHA" \
+  --observed-content-id "$CONTENT_ID" \
+  --observed-vulkan Vulkan0 0000:03:00.0 "$VULKAN_ICD" "$VULKAN_PLUGIN_SHA" \
+  --observed-chat-max-message-bytes 65536 \
+  --observed-chat-max-generation-tokens 2048 \
+  --observed-chat-operation-timeout-seconds 240 \
+  --observed-chat-reasoning-mode direct
+```
+
+To open the pilot session, send `mode: "observed_gguf"`, `model_id:
+"qwen3.8-27b"`, `device: "Vulkan0"`, `context_size: 16384`, the matching
+inventory `artifact_id` and `content_id`, and the Vulkan `device_fingerprint`.
+Select `model_default` in the same command to use the pilot with normal
+rendering. On a `model_default` instance only eligible sessions receive the
+pilot. Ordinary sessions still have to meet their own admission requirements.
+
+An invalid startup combination exits with status 2 and an error on stderr.
+An incompatible observed GGUF session in `direct` can return HTTP 422
+`CHAT_OBSERVED_UNAVAILABLE` and is never opened as a Legacy fallback. An invalid
+or missing pilot operation ID or out-of-range turn budget returns HTTP 400
+`REQUEST_INVALID`. An input or reserve exceeding the effective context returns
+HTTP 422 `CHAT_CONTEXT_EXCEEDED`. Core distinguishes these restrictions in its
+local diagnostics. A timeout or invalid runtime response retains the existing
+failure contract and leaves the turn unconfirmed.
 
 ## Observed GGUF chat generation timeout
 

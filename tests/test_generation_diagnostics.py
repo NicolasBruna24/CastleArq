@@ -2,10 +2,12 @@
 
 from contextvars import copy_context
 import http.client
+import io
 import json
 import logging
 import socket
 import threading
+import uuid
 from types import SimpleNamespace
 from unittest import mock
 
@@ -51,8 +53,10 @@ def completion(output=VISIBLE, count=16, *, finish="stop", usage=True):
     return payload
 
 
-def open_chat(runtime, **options):
+def open_chat(runtime, *, requested_context=None, **options):
     handler, registry, _ = runtime.persistent_fixture(**options)
+    if requested_context is not None:
+        handler._read_json_body.return_value["context_size"] = requested_context
     handler._handle_chat_create()
     status, body = handler._send_json.call_args.args
     assert status == 201, body
@@ -227,14 +231,18 @@ def test_observed_failure(runtime, caplog, route, case, reason, status):
     assert all(marker not in logs and marker not in json.dumps(body) for marker in MARKERS)
 
 
-@pytest.mark.parametrize(("response", "reason", "status"), [
-    (TimeoutError(EXCEPTION), "count_timeout", 503),
-    ({}, "token_count_missing", 503),
-    ({"input_tokens": True}, "token_count_invalid", 503),
-    ({"input_tokens": 1000}, "context_exceeded", 422),
-    ({"error": {"type": "exceed_context_size_error", "message": REMOTE}}, "context_exceeded", 422),
+@pytest.mark.parametrize(("response", "reason", "restriction", "status"), [
+    (TimeoutError(EXCEPTION), "count_timeout", "token_count_unavailable", 503),
+    ({}, "token_count_missing", "token_count_unavailable", 503),
+    ({"input_tokens": True}, "token_count_invalid", "token_count_unavailable", 503),
+    ({"input_tokens": 0}, "token_count_invalid", "token_count_unavailable", 503),
+    ({"input_tokens": "32"}, "token_count_invalid", "token_count_unavailable", 503),
+    ({"input_tokens": 1024}, "context_exceeded", "context_input_tokens_exceeded", 422),
+    ({"input_tokens": 992}, "context_exceeded", "context_generation_reserve_insufficient", 422),
+    ({"error": {"type": "exceed_context_size_error", "message": REMOTE}},
+     "context_exceeded", "runtime_context_rejected", 422),
 ])
-def test_observed_chat_count(runtime, caplog, response, reason, status):
+def test_observed_chat_count(runtime, caplog, response, reason, restriction, status):
     handler, sid, session = open_chat(runtime)
     if isinstance(response, dict):
         response = runtime.response(400 if "error" in response else 200, response)
@@ -245,6 +253,7 @@ def test_observed_chat_count(runtime, caplog, response, reason, status):
     assert session.turns == ()
     assert session.state.value == ("ready" if status == 422 else "failed")
     assert events(caplog)[0]["reason"] == reason
+    assert events(caplog)[0]["restriction"] == restriction
     assert events(caplog)[0]["phase"] == "count"
     if status == 422:
         assert handler._send_json.call_args.args[1]["error_code"] == "CHAT_CONTEXT_EXCEEDED"
@@ -258,6 +267,332 @@ def test_observed_chat_count(runtime, caplog, response, reason, status):
     assert [call.args[1] for call in requests if call.args[0] == "POST"] == [
         "/v1/chat/completions/input_tokens",
     ]
+    assert all(marker not in caplog.text for marker in MARKERS)
+
+
+@pytest.mark.parametrize("character", ["A", "é", "中", "😀"])
+def test_chat_message_byte_limit_preserves_confirmed_history(runtime, caplog, character):
+    handler, sid, session = open_chat(runtime)
+    size = len(character.encode("utf-8"))
+    exact = character * (4096 // size) + "A" * (4096 % size)
+    runtime.http.return_value.getresponse.side_effect = (
+        runtime.response(200, {"input_tokens": 991}), runtime.response(200, completion()),
+    )
+    handler._read_json_body.return_value = {"prompt": exact}
+    handler._handle_chat_turn(sid)
+    assert handler._send_json.call_args.args[0] == 200
+    confirmed = session.turns
+    assert confirmed[0].user == exact
+    caplog.clear()
+    handler._read_json_body.return_value = {"prompt": exact + "A"}
+    with mock.patch.object(session, "_authorize", wraps=session._authorize) as authorize:
+        handler._handle_chat_turn(sid)
+    authorize.assert_not_called()
+    assert session.state.value == "ready" and session.turns == confirmed
+    assert handler._send_json.call_args.args == (422, {
+        "error_code": "CHAT_CONTEXT_EXCEEDED", "error": "The conversation or message exceeds the context limit",
+    })
+    record, = events(caplog)
+    assert record["phase"] == "validation" and record["restriction"] == "message_bytes_exceeded"
+    assert exact not in caplog.text and sid not in caplog.text
+
+
+@pytest.mark.parametrize("character", ["A", "é", "中", "😀"])
+def test_opt_in_accepts_exact_utf8_ceiling_but_rejects_one_more_byte(runtime, caplog, character):
+    handler, sid, session = open_chat(runtime, observed_chat_max_message_bytes=65536)
+    width = len(character.encode("utf-8"))
+    exact = character * (65536 // width) + "A" * (65536 % width)
+    calls = runtime.http.return_value.request
+    calls.reset_mock()
+    runtime.http.return_value.getresponse.side_effect = (
+        runtime.response(200, {"input_tokens": 991}), runtime.response(200, completion()),
+    )
+    handler._read_json_body.return_value = {"prompt": exact}
+    handler._handle_chat_turn(sid)
+    assert handler._send_json.call_args.args[0] == 200
+    assert session.max_message_bytes == 65536 and session.turns[0].user == exact
+    count_call, generation_call = calls.call_args_list
+    assert count_call.args == ("POST", "/v1/chat/completions/input_tokens")
+    assert generation_call.args == ("POST", "/v1/chat/completions")
+    assert count_call.kwargs["body"] == generation_call.kwargs["body"]
+
+    caplog.clear()
+    calls.reset_mock()
+    handler._read_json_body.return_value = {"prompt": exact + "A"}
+    with mock.patch.object(session, "_authorize", wraps=session._authorize) as authorize:
+        handler._handle_chat_turn(sid)
+    authorize.assert_not_called()
+    calls.assert_not_called()
+    assert handler._send_json.call_args.args[0] == 422
+    assert len(session.turns) == 1 and session.state.value == "ready"
+    record, = events(caplog)
+    assert record["restriction"] == "message_bytes_exceeded" and exact not in caplog.text
+
+
+@pytest.mark.parametrize(("reply", "status", "restriction"), [
+    ({"input_tokens": 4096}, 422, "context_input_tokens_exceeded"),
+    ({"input_tokens": 4064}, 422, "context_generation_reserve_insufficient"),
+    ({}, 503, "token_count_unavailable"),
+    ({"input_tokens": False}, 503, "token_count_unavailable"),
+])
+def test_opt_in_still_requires_count_and_generation_reserve(runtime, caplog, reply, status, restriction):
+    handler, sid, session = open_chat(
+        runtime, requested_context=4096, slot_context=4096, model_context=16384,
+        observed_chat_max_message_bytes=8192,
+    )
+    assert session.context_size == 4096
+    prompt = HISTORY + "é" * 3000
+    assert 4096 < len(prompt.encode("utf-8")) < 8192
+    calls = runtime.http.return_value.request
+    calls.reset_mock()
+    runtime.http.return_value.getresponse.side_effect = (runtime.response(200, reply),)
+    handler._read_json_body.return_value = {"prompt": prompt, "max_tokens": 32}
+    handler._handle_chat_turn(sid)
+    assert handler._send_json.call_args.args[0] == status
+    assert session.turns == () and session.state.value == ("ready" if status == 422 else "failed")
+    assert [call.args for call in calls.call_args_list if call.args[0] == "POST"] == [
+        ("POST", "/v1/chat/completions/input_tokens"),
+    ]
+    assert events(caplog)[0]["restriction"] == restriction
+    assert HISTORY not in caplog.text
+
+
+@pytest.mark.parametrize(("limit", "status"), [(4096, 400), (4097, 201)])
+def test_restored_and_new_gguf_messages_share_opt_in_limit(runtime, caplog, limit, status):
+    handler, registry, _ = runtime.persistent_fixture(
+        slot_context=4096, model_context=16384, observed_chat_max_message_bytes=limit,
+    )
+    saved = "é" * 2048 + "A"
+    handler._read_json_body.return_value.update(context_size=4096, initial_history=[
+        {"role": "user", "content": saved}, {"role": "assistant", "content": HISTORY},
+    ])
+    runtime.http.return_value.getresponse.side_effect = (
+        runtime.response(200, {"status": "ok"}), runtime.response(200, {"input_tokens": 2048}),
+        runtime.response(200, {"input_tokens": 4063}), runtime.response(200, completion()),
+    )
+    handler._handle_chat_create()
+    actual, body = handler._send_json.call_args.args
+    assert actual == status
+    if status == 400:
+        assert body["error_code"] == "CHAT_INVALID_HISTORY" and len(registry) == 0
+        assert events(caplog)[0]["restriction"] == "history_message_bytes_exceeded"
+        runtime.popen.assert_not_called()
+        return
+    sid = body["session_id"]
+    assert body["restored_turn_count"] == 1
+    session = registry.get(sid).session
+    assert session.max_message_bytes == limit and session.turns[0].user == saved
+    handler._read_json_body.return_value = {"prompt": saved}
+    handler._handle_chat_turn(sid)
+    assert handler._send_json.call_args.args[0] == 200
+    assert len(session.turns) == 2
+    assert session.turns[1].user == saved
+
+
+def test_client_cannot_raise_observed_chat_limit(runtime):
+    handler, registry, _ = runtime.persistent_fixture()
+    config = handler._read_json_body.return_value
+    config["max_message_bytes"] = 65536
+    handler._handle_chat_create()
+    assert handler._send_json.call_args.args == (400, {
+        "error_code": "REQUEST_INVALID", "error": "unknown field: max_message_bytes",
+    })
+    runtime.popen.assert_not_called()
+    del config["max_message_bytes"]
+    handler._handle_chat_create()
+    sid = handler._send_json.call_args.args[1]["session_id"]
+    session = registry.get(sid).session
+    handler._read_json_body.return_value = {"prompt": PROMPT, "max_message_bytes": 65536}
+    with mock.patch.object(session, "_authorize", wraps=session._authorize) as authorize:
+        handler._handle_chat_turn(sid)
+    authorize.assert_not_called()
+    assert handler._send_json.call_args.args[0] == 400
+    assert session.max_message_bytes == 4096 and session.turns == ()
+
+
+def test_opt_in_keeps_http_body_limit_for_aggregate_restoration(runtime, caplog):
+    handler, registry, _ = runtime.persistent_fixture(observed_chat_max_message_bytes=65536)
+    payload = handler._read_json_body.return_value
+    payload["initial_history"] = [
+        {"role": "user", "content": "A" * 65536}, {"role": "assistant", "content": VISIBLE},
+    ] * 17
+    raw = json.dumps(payload).encode("utf-8")
+    assert api.MAX_REQUEST_BODY_BYTES < len(raw) < api.DRAIN_CAP_BYTES
+    del handler._read_json_body
+    handler.rfile = io.BytesIO(raw)
+    handler.headers["Content-Length"] = str(len(raw))
+    handler._handle_chat_create()
+    assert handler._send_json.call_args.args == (413, {
+        "error": "request body too large", "error_code": "REQUEST_INVALID",
+    })
+    runtime.popen.assert_not_called()
+    assert len(registry) == 0
+    assert events(caplog)[0]["restriction"] == "request_body_bytes_exceeded"
+
+
+def test_opt_in_keeps_openvino_restored_user_byte_limit(runtime, caplog):
+    handler, registry, _ = runtime.persistent_fixture(observed_chat_max_message_bytes=65536)
+    handler._read_json_body.return_value.update(mode="openvino", initial_history=[
+        {"role": "user", "content": "é" * 2049}, {"role": "assistant", "content": HISTORY},
+    ])
+    handler._handle_chat_create()
+    assert handler._send_json.call_args.args[0] == 400
+    assert handler._send_json.call_args.args[1]["error_code"] == "CHAT_INVALID_HISTORY"
+    assert len(registry) == 0
+    assert events(caplog)[0]["restriction"] == "history_message_bytes_exceeded"
+
+
+@pytest.mark.parametrize(("frontier", "restriction"), [
+    ("turns", "turn_limit_exceeded"), ("operations", "operation_limit_exceeded"),
+])
+def test_chat_turn_and_operation_limits_are_independent(runtime, caplog, frontier, restriction):
+    handler, sid, session = open_chat(runtime)
+    if frontier == "turns":
+        session._turns.extend([chat.ChatTurn(HISTORY, VISIBLE)] * 31)
+    else:
+        session._used_operations.update(str(uuid.uuid4()) for _ in range(255))
+    runtime.http.return_value.getresponse.side_effect = (
+        runtime.response(200, {"input_tokens": 991}), runtime.response(200, completion()),
+    )
+    handler._read_json_body.return_value = {"prompt": PROMPT, "operation_id": str(uuid.uuid4())}
+    handler._handle_chat_turn(sid)
+    assert handler._send_json.call_args.args[0] == 200
+    confirmed = session.turns
+    assert len(confirmed) == (32 if frontier == "turns" else 1)
+    caplog.clear()
+    handler._read_json_body.return_value = {"prompt": PROMPT, "operation_id": str(uuid.uuid4())}
+    with mock.patch.object(session, "_authorize", wraps=session._authorize) as authorize:
+        handler._handle_chat_turn(sid)
+    authorize.assert_not_called()
+    assert handler._send_json.call_args.args[0] == 422
+    assert handler._send_json.call_args.args[1]["error_code"] == "CHAT_CONTEXT_EXCEEDED"
+    assert session.state.value == "ready" and session.turns == confirmed
+    record, = events(caplog)
+    assert record["phase"] == "validation" and record["restriction"] == restriction
+    if frontier == "operations":
+        assert len(session._used_operations) == 256
+        runtime.http.return_value.getresponse.side_effect = (
+            runtime.response(200, {"input_tokens": 991}), runtime.response(200, completion()),
+        )
+        handler._read_json_body.return_value = {"prompt": PROMPT}
+        handler._handle_chat_turn(sid)
+        assert handler._send_json.call_args.args[0] == 200
+    assert all(marker not in caplog.text for marker in MARKERS)
+
+
+@pytest.mark.parametrize(("limit", "code"), [
+    (0, "REQUEST_INVALID"), (1023, "REQUEST_INVALID"), (True, "REQUEST_INVALID"),
+    (513, "CHAT_INVALID_TOKEN_LIMIT"),
+])
+def test_chat_generation_budget_rejected_before_authorization(runtime, caplog, limit, code):
+    handler, sid, session = open_chat(runtime)
+    handler._read_json_body.return_value = {"prompt": PROMPT, "max_tokens": limit}
+    with mock.patch.object(session, "_authorize", wraps=session._authorize) as authorize:
+        handler._handle_chat_turn(sid)
+    authorize.assert_not_called()
+    assert handler._send_json.call_args.args[0] == 400
+    assert handler._send_json.call_args.args[1]["error_code"] == code
+    assert session.state.value == "ready" and not session.turns
+    record, = events(caplog)
+    assert record["phase"] == "validation" and record["restriction"] == "generation_budget_invalid"
+
+
+@pytest.mark.parametrize(("pairs", "text", "restriction"), [
+    (32, HISTORY, "history_turn_limit_exceeded"),
+    (1, "😀" * 1024 + "A", "history_message_bytes_exceeded"),
+    (0, HISTORY, "history_invalid"),
+])
+def test_invalid_restoration_is_rejected_before_launch(runtime, caplog, pairs, text, restriction):
+    handler, registry, _ = runtime.persistent_fixture()
+    user = {"role": "user", "content": text}
+    assistant = {"role": "assistant", "content": VISIBLE}
+    handler._read_json_body.return_value["initial_history"] = [user, assistant] * pairs if pairs else [user]
+    handler._handle_chat_create()
+    assert handler._send_json.call_args.args[0] == 400
+    assert handler._send_json.call_args.args[1]["error_code"] == "CHAT_INVALID_HISTORY"
+    runtime.popen.assert_not_called()
+    assert len(registry) == 0
+    record, = events(caplog)
+    assert record["route"] == "chat_create" and record["restriction"] == restriction
+    assert text not in caplog.text and VISIBLE not in caplog.text
+
+
+@pytest.mark.parametrize(("count", "status", "restriction"), [
+    (1022, 201, None),
+    (1023, 422, "context_generation_reserve_insufficient"),
+    ({}, 503, "token_count_unavailable"),
+    (TimeoutError(EXCEPTION), 503, "token_count_unavailable"),
+    (http.client.BadStatusLine(EXCEPTION), 500, "token_count_unavailable"),
+])
+def test_restore_count_diagnostics_and_cleanup(runtime, caplog, count, status, restriction):
+    handler, registry, _ = runtime.persistent_fixture(slot_context=1024, model_context=2048)
+    saved = [{"role": "user", "content": HISTORY}, {"role": "assistant", "content": VISIBLE}]
+    handler._read_json_body.return_value.update(context_size=1024, initial_history=saved)
+    payload = {"input_tokens": count} if type(count) is int else count
+    reply = runtime.response(200, payload) if isinstance(payload, dict) else payload
+    runtime.http.return_value.getresponse.side_effect = (runtime.response(200, {"status": "ok"}), reply)
+    handler._handle_chat_create()
+    assert handler._send_json.call_args.args[0] == status
+    if status == 201:
+        assert len(registry) == 1
+        assert handler._send_json.call_args.args[1]["restored_turn_count"] == 1
+    else:
+        assert len(registry) == 0
+        assert events(caplog)[0]["route"] == "chat_restore"
+        assert events(caplog)[0]["restriction"] == restriction
+        runtime.assert_stopped()
+    assert not any(call.args == ("POST", "/v1/chat/completions")
+                   for call in runtime.http.return_value.request.call_args_list)
+    logs = caplog.text + str(handler.log_error.call_args_list)
+    assert all(marker not in logs for marker in MARKERS)
+
+
+def test_http_body_boundary_keeps_413_and_diagnostic(runtime, caplog):
+    handler, _, _ = runtime.persistent_fixture()
+    handler.rfile = io.BytesIO(b" " * api.MAX_REQUEST_BODY_BYTES)
+    handler.headers["Content-Length"] = str(api.MAX_REQUEST_BODY_BYTES)
+    assert len(handler._read_body()) == api.MAX_REQUEST_BODY_BYTES
+    assert events(caplog) == []
+
+    handler.headers["Content-Length"] = str(api.MAX_REQUEST_BODY_BYTES + 1)
+    assert handler._read_body() is None
+    assert handler._send_json.call_args.args == (413, {
+        "error": "request body too large", "error_code": "REQUEST_INVALID",
+    })
+    record, = events(caplog)
+    assert record["route"] == "http" and record["restriction"] == "request_body_bytes_exceeded"
+
+
+def test_openvino_rejections_use_characters_and_preserve_restoration(runtime, caplog):
+    handler, registry, _ = runtime.persistent_fixture()
+    service = mock.Mock()
+    service.supports_chat_cancellation.return_value = False
+    service.generate.return_value = SimpleNamespace(text=VISIBLE, metrics=None)
+    restored = (chat.ChatTurn("é" * 3998, "A"),)
+    identity = SimpleNamespace(manifest_path=runtime.artifact)
+    session = chat.OpenVINOChatSession(None, identity, device="CPU", service=service, initial_turns=restored)
+    sid = str(uuid.uuid4())
+    registry.register(sid, api._ChatSessionEntry(session=session, model_id="demo", mode="openvino"))
+
+    for prompt, restriction in [
+        ("😀" * 4001, "message_characters_exceeded"),
+        ("éé", "history_character_limit_exceeded"),
+    ]:
+        caplog.clear()
+        handler._read_json_body.return_value = {"prompt": prompt}
+        handler._handle_chat_turn(sid)
+        assert handler._send_json.call_args.args[0] == 422
+        assert handler._send_json.call_args.args[1]["error_code"] == "CHAT_CONTEXT_EXCEEDED"
+        assert session.state.value == "ready"
+        assert api._session_turn_count(session) == len(restored)
+        service.generate.assert_not_called()
+        record, = events(caplog)
+        assert record["route"] == "chat_openvino" and record["restriction"] == restriction
+
+    handler._read_json_body.return_value = {"prompt": "é"}
+    handler._handle_chat_turn(sid)
+    assert handler._send_json.call_args.args[0] == 200
+    assert service.generate.call_args.kwargs["history"] == ((restored[0].user, restored[0].assistant),)
 
 
 def test_observed_chat_history_and_log_privacy(runtime, caplog):

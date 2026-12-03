@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -86,6 +87,12 @@ def has_chat_template(path: str | Path) -> bool:
     """Check for the default chat template that llama.cpp loads from the GGUF."""
     template = _read_metadata_string(path, "tokenizer.chat_template")
     return bool(template and template.strip())
+
+
+def chat_template_sha256(path: str | Path) -> str | None:
+    """Identify the exact bytes of the model's default chat template."""
+    template = _read_metadata_string(path, "tokenizer.chat_template")
+    return hashlib.sha256(template.encode("utf-8")).hexdigest() if template else None
 
 
 def read_context_length(path: str | Path) -> int | None:
