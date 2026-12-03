@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 from .api import APIConfigurationError, serve
+from ._prolonged_chat import EXPERIMENTAL_TARGET, REASONING_MODES, configure as configure_prolonged_chat
 from .runtime_artifact_observer import (
     LlamaServerLoadObserver, RuntimeObservationError, ServerVulkanTarget,
     validate_observed_chat_generation_timeout,
@@ -123,7 +124,10 @@ from .selection import RuntimeBackendSelector, RuntimeSelection, RuntimeSelectio
 from .application_wiring import compose_training_dependencies
 from .sources import HuggingFaceSource, SourceError
 from .sources.huggingface import _download_url, detect_quantization
-from .chat import ChatSessionError, start_chat_session
+from .chat import (
+    DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES, OBSERVED_CHAT_MESSAGE_BYTES_CEILING,
+    ChatSessionError, start_chat_session, validate_observed_chat_max_message_bytes,
+)
 from .artifact_selection import ArtifactSelectionError, select_artifact
 from .application_wiring import (
     compose_acquisition_service,
@@ -3247,6 +3251,10 @@ def serve_command(
     observed_content_id: str | None = None,
     observed_vulkan: list[str] | None = None,
     observed_chat_generation_timeout_seconds: int | None = None,
+    observed_chat_max_message_bytes: int | None = None,
+    observed_chat_max_generation_tokens: int | None = None,
+    observed_chat_operation_timeout_seconds: int | None = None,
+    observed_chat_reasoning_mode: str = "model_default",
 ) -> int:
     """Start the HTTP API server (loopback-only).
 
@@ -3281,10 +3289,14 @@ def serve_command(
     """
     host = host or "127.0.0.1"
     port = 8000 if port is None else port
-    if all(value is None for value in (
-        llama_server, llama_server_sha256, observed_content_id, observed_vulkan,
-        observed_chat_generation_timeout_seconds,
-    )):
+    if (
+        type(observed_chat_reasoning_mode) is str and observed_chat_reasoning_mode == "model_default"
+        and all(value is None for value in (
+            llama_server, llama_server_sha256, observed_content_id, observed_vulkan,
+            observed_chat_generation_timeout_seconds, observed_chat_max_message_bytes,
+            observed_chat_max_generation_tokens, observed_chat_operation_timeout_seconds,
+        ))
+    ):
         return serve(host=host, port=port, model_store=model_store)
 
     if not llama_server or not llama_server_sha256 or not observed_content_id:
@@ -3295,6 +3307,21 @@ def serve_command(
         print("serve requires SHA-256 hex digests for --llama-server-sha256 and --observed-content-id", file=sys.stderr)
         return 2
     try:
+        pilot = configure_prolonged_chat(
+            observed_chat_max_generation_tokens, observed_chat_operation_timeout_seconds,
+            observed_chat_generation_timeout_seconds, reasoning_mode=observed_chat_reasoning_mode,
+        )
+        if pilot is not None:
+            pinned = EXPERIMENTAL_TARGET
+            if (
+                llama_server_sha256.lower() != pinned.executable_sha or observed_content_id.lower() != pinned.content_id
+                or observed_vulkan is None or len(observed_vulkan) != 4 or observed_vulkan[0] != pinned.device
+                or observed_vulkan[1].lower() != pinned.pci or observed_vulkan[3].lower() != pinned.plugin_sha
+            ):
+                raise ValueError("Observed GGUF pilot requires its pinned runtime, content and Vulkan device")
+        message_limit = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES
+        if observed_chat_max_message_bytes is not None:
+            message_limit = validate_observed_chat_max_message_bytes(observed_chat_max_message_bytes)
         observer_options = {}
         if observed_chat_generation_timeout_seconds is not None:
             observer_options["chat_generation_timeout_seconds"] = validate_observed_chat_generation_timeout(
@@ -3309,6 +3336,8 @@ def serve_command(
                 raise ValueError("CASTLEARQ_CHAT_CONTEXT_MAX must be an integer token count")
             observer_options["chat_context_max"] = int(context_max)
         observer = LlamaServerLoadObserver(llama_server, llama_server_sha256, **observer_options)
+        if pilot is not None and not observer.supports_prolonged_chat(observed_content_id.lower()):
+            raise ValueError("Observed GGUF pilot device or runtime evidence does not match")
         if observed_chat_generation_timeout_seconds is not None:
             print(
                 f"Observed GGUF chat generation timeout: {observer.chat_generation_timeout_seconds} seconds",
@@ -3317,6 +3346,8 @@ def serve_command(
         return serve(
             host=host, port=port, model_store=model_store,
             server_load_observer=observer, observed_content_id=observed_content_id.lower(),
+            observed_chat_max_message_bytes=message_limit,
+            **({"pilot_policy": pilot} if pilot is not None else {}),
         )
     except (RuntimeObservationError, APIConfigurationError, OSError, ValueError) as error:
         print(f"Cannot start configured serve: {error}", file=sys.stderr)
@@ -3574,6 +3605,25 @@ def main() -> int:
     parser.add_argument(
         "--observed-chat-generation-timeout-seconds", metavar="N",
         help="generation timeout for observed GGUF chat in serve (45 to 75 seconds, default: 45)",
+    )
+    parser.add_argument(
+        "--observed-chat-max-generation-tokens", metavar="N", type=int,
+        help="opt-in observed GGUF chat pilot generation maximum (1023 to 2048)",
+    )
+    parser.add_argument(
+        "--observed-chat-operation-timeout-seconds", metavar="N", type=int,
+        help="opt-in observed GGUF chat pilot operation deadline (240 seconds)",
+    )
+    parser.add_argument(
+        "--observed-chat-reasoning-mode", choices=REASONING_MODES,
+        help="experimental observed GGUF chat rendering mode in serve (default: model_default)",
+    )
+    parser.add_argument(
+        "--observed-chat-max-message-bytes", metavar="N",
+        help=(
+            "UTF-8 bytes per user message in observed GGUF chat in serve "
+            f"(default: {DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES}, maximum: {OBSERVED_CHAT_MESSAGE_BYTES_CEILING})"
+        ),
     )
     parser.add_argument(
         "--observed-vulkan", nargs=4, metavar=("DEVICE", "PCI", "ICD", "PLUGIN_SHA256"),
@@ -3850,7 +3900,9 @@ def main() -> int:
             parser.error(str(error))
     for flag in (
         "host", "port", "llama_server", "llama_server_sha256", "observed_content_id",
-        "observed_chat_generation_timeout_seconds",
+        "observed_chat_generation_timeout_seconds", "observed_chat_max_message_bytes",
+        "observed_chat_max_generation_tokens", "observed_chat_operation_timeout_seconds",
+        "observed_chat_reasoning_mode",
     ):
         if getattr(args, flag) is not None and args.command != "serve":
             parser.error(f"--{flag.replace('_', '-')} is not valid for command '{args.command}'")
@@ -3861,6 +3913,12 @@ def main() -> int:
         if not raw_timeout.isascii() or not raw_timeout.isdecimal() or len(digits) > 2:
             parser.error("--observed-chat-generation-timeout-seconds requires an ASCII integer from 45 to 75")
         observed_timeout = int(digits or "0")
+    observed_message_limit = None
+    if args.observed_chat_max_message_bytes is not None:
+        raw_limit = args.observed_chat_max_message_bytes
+        if not re.fullmatch(r"[0-9]{1,5}", raw_limit):
+            parser.error("--observed-chat-max-message-bytes requires an ASCII integer")
+        observed_message_limit = int(raw_limit)
     # B9.99 (B3): the admitted-model options belong to the admitted command
     # only. Dashes in argparse map to underscores in `args`.
     for flag in (
@@ -4069,6 +4127,10 @@ def main() -> int:
             observed_content_id=args.observed_content_id,
             observed_vulkan=args.observed_vulkan,
             observed_chat_generation_timeout_seconds=observed_timeout,
+            observed_chat_max_message_bytes=observed_message_limit,
+            observed_chat_max_generation_tokens=args.observed_chat_max_generation_tokens,
+            observed_chat_operation_timeout_seconds=args.observed_chat_operation_timeout_seconds,
+            observed_chat_reasoning_mode=args.observed_chat_reasoning_mode or "model_default",
         )
     elif args.command == "admitted":
         return _admitted_command(

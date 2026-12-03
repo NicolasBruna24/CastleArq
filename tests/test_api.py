@@ -555,6 +555,56 @@ class ServerLifecycleTests(unittest.TestCase):
                 observer.assert_not_called()
                 serve.assert_not_called()
 
+    def test_cli_wires_observed_chat_message_limit(self):
+        argv = [
+            "castlearq", "serve", "--llama-server", "/simulated/llama-server",
+            "--llama-server-sha256", "a" * 64, "--observed-content-id", "b" * 64,
+        ]
+        for requested, effective in [(None, 4096), (4096, 4096), (4097, 4097), (65536, 65536)]:
+            options = [] if requested is None else ["--observed-chat-max-message-bytes", str(requested)]
+            with (
+                self.subTest(requested=requested),
+                mock.patch("sys.argv", argv + options),
+                mock.patch("castlearq.main.LlamaServerLoadObserver") as observer,
+                mock.patch("castlearq.main.serve", return_value=0) as serve,
+            ):
+                self.assertEqual(cli_main(), 0)
+                observer.assert_called_once()
+                self.assertEqual(serve.call_args.kwargs["observed_chat_max_message_bytes"], effective)
+
+    def test_cli_rejects_invalid_observed_chat_message_limits_before_startup(self):
+        flag = "--observed-chat-max-message-bytes"
+        observed = [
+            "--llama-server", "/simulated/llama-server",
+            "--llama-server-sha256", "a" * 64, "--observed-content-id", "b" * 64,
+        ]
+        cases = [
+            ["serve", *observed, f"{flag}={value}"]
+            for value in ("-1", "0", "4095", "65537", "65536.0", "nan", "６５５３６", "+4096", "")
+        ] + [["models", flag, "8192"], ["serve", flag, "8192"]]
+        for args in cases:
+            with (
+                self.subTest(args=args),
+                mock.patch("sys.argv", ["castlearq", *args]),
+                mock.patch("sys.stderr", new_callable=io.StringIO),
+                mock.patch("castlearq.main.LlamaServerLoadObserver") as observer,
+                mock.patch("castlearq.main.serve") as serve,
+            ):
+                try:
+                    status = cli_main()
+                except SystemExit as error:
+                    status = error.code
+                self.assertEqual(status, 2)
+                observer.assert_not_called()
+                serve.assert_not_called()
+
+    def test_build_server_rejects_invalid_or_unconfigured_message_limit_before_binding(self):
+        for value in (True, "4096", 0, 65537, 8192):
+            with self.subTest(value=value), mock.patch("castlearq.api._APIServer") as server:
+                with self.assertRaises(APIConfigurationError):
+                    build_server(observed_chat_max_message_bytes=value)
+                server.assert_not_called()
+
 
 def _evaluation(
     model_id, *, status="evaluated", verdict="compatible", has_conditions=False,

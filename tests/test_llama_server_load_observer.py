@@ -829,6 +829,9 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         self, *, template=True, pinned=True, vulkan=False, slot_context=None,
         chat_context_max=observation.OBSERVED_CHAT_OPERATIONAL_MAX, model_context=None, verified_runtime=False,
         chat_generation_timeout_seconds=observation.OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
+        observed_chat_max_message_bytes=api.DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
+        pilot_policy=None,
+        context_metadata_key=b"llama.context_length",
     ):
         if template:
             key, value = b"tokenizer.chat_template", b"template"
@@ -838,7 +841,7 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
             self.artifact.write_bytes(updated)
             self.content_id = hashlib.sha256(updated).hexdigest()
         if model_context is not None:
-            key = b"llama.context_length"
+            key = context_metadata_key
             original = self.artifact.read_bytes()
             count = struct.unpack("<Q", original[16:24])[0]
             updated = original[:16] + struct.pack("<Q", count + 1) + original[24:]
@@ -869,6 +872,8 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         handler = object.__new__(api._make_handler(
             (), store, "test", threading.Lock(), chat_registry=registry,
             server_load_observer=server, observed_content_id=self.content_id if pinned else None,
+            observed_chat_max_message_bytes=observed_chat_max_message_bytes,
+            pilot_policy=pilot_policy,
         ))
         for method in ("_send_json", "log_message", "log_error", "send_response", "end_headers"):
             setattr(handler, method, mock.Mock())

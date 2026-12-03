@@ -12,11 +12,10 @@ execution against that runtime.
 Core also manages local OpenVINO models. The project is independent and focuses
 on tested Intel hardware.
 
-> **Version note.** This source declares Core `0.7.1` and is being validated
+> **Version note.** This source declares Core `0.8.0` and is being validated
 > as a local candidate. Publication status is tracked separately. Identify it
-> by its source revisions, package versions and package hashes. See the
-> [0.7.1 maintenance notes](CHANGELOG.md#071) for the validated profiles and
-> known limitations.
+> by its source revisions, package versions and package hashes. The
+> [0.8.0 changelog](CHANGELOG.md#080) records the scope and known limitations.
 
 The scope proposed here is independent Core. Desktop remains a private
 candidate pending its Qt stability blocker.
@@ -83,24 +82,29 @@ Throughout this document:
 CastleArq is for developers already working with local AI models on Linux.
 It is not a consumer application. Linux is the exercised baseline. Use an isolated Python environment. The package declares Python 3.11 or later. The physical reference used Python 3.14.8 on Ubuntu 26.10. See [tested hardware, model profiles and runtime requirements](docs/runtime-compatibility.md).
 
-From the directory containing the selected wheel, sdist and its `SHA256SUMS`:
+After the candidate artifacts have been built and verified, use the selected
+wheel or sdist with its `SHA256SUMS`.
 
 ```bash
 sha256sum -c SHA256SUMS
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index ./castlearq-0.7.1-py3-none-any.whl
+python -m pip install --no-index ./castlearq-0.8.0-py3-none-any.whl
 python -m pip check
 castlearq --version
 ```
 
-For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools and wheel, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.7.1.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the initial public scope.
+For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools and wheel, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.8.0.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the initial public scope.
 
 Use `castlearq store` to inspect the active ModelStore. To isolate an import and its executions, supply the same absolute `--model-store PATH` to each command. Without it, Core looks at the configured model directory, XDG storage and the documented legacy fallback. Verify that enough disk space is available for a managed copy of the model.
 
 ### Public runtime scope
 
 Observed GGUF CPU, observed GGUF Vulkan with the tested build and device, and OpenVINO CPU are the recommended profiles. OpenVINO GPU remains experimental outside supported public scope. GGUF context and destination offers depend on the selected artifact and runtime. All execution requests are subject to admission. See the [capability matrix](docs/runtime-compatibility.md).
+
+Observed GGUF chat retains its Legacy defaults. Expanded messages are an
+independent opt-in. Prolonged generation and `direct` reasoning are experimental
+opt-ins for the verified pilot profile. See the [HTTP configuration guide](docs/http-api.md#observed-gguf-chat-configuration).
 
 ## Runtime setup
 
