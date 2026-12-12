@@ -499,10 +499,13 @@ def resolve_llama_runtime(
     return ResolvedLlamaRuntime(identity, capability if capability.available else None)
 
 
-def _run_runtime_probe(command: tuple[str, ...], *, env: dict[str, str] | None = None) -> RuntimeProbeResult:
+def _run_runtime_probe(
+    command: tuple[str, ...], *, env: dict[str, str] | None = None, pass_fds: tuple[int, ...] = (),
+) -> RuntimeProbeResult:
     try:
         result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=5, env=env
+            command, capture_output=True, text=True, check=False, timeout=5, env=env,
+            **({"pass_fds": pass_fds} if pass_fds else {}),
         )
     except (OSError, subprocess.SubprocessError) as error:
         return RuntimeProbeResult(1, "", str(error))

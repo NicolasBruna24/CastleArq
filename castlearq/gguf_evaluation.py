@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ._verity import ProtectedGGUF
 from .compatibility_knowledge import (
     KnowledgeAssertion,
     KnowledgeKind,
@@ -127,6 +128,7 @@ def evaluate_gguf_artifact(
     runtime_artifact_device: str | None = None,
     runtime_device: RuntimeDevice | None = None,
     runtime_backend_evidence: RuntimeBackendEvidence | None = None,
+    protected: ProtectedGGUF | None = None,
 ) -> GGUFEvaluation:
     """Evaluate a resolved GGUF artifact against the strict pipeline.
 
@@ -161,7 +163,16 @@ def evaluate_gguf_artifact(
     # trusting any evidence read from the file. Fail-closed: a mismatch
     # means the artifact is not the one we think it is.
     integrity_verified = False
-    if artifact.content_id is not None:
+    if protected is not None:
+        protected.check_manifest(artifact)
+        with protected.open(physical_path, artifact.content_id) as (fd, _):
+            try:
+                physical_evidence = read_architecture_evidence(Path(f"/proc/self/fd/{fd}"))
+            except GGUFReadError:
+                raise GGUEvaluationError("Protected GGUF metadata could not be read") from None
+        actual_hash = protected.content_id
+        integrity_verified = True
+    elif artifact.content_id is not None:
         actual_hash = _sha256_file(physical_path)
         if actual_hash.lower() != artifact.content_id.lower():
             raise GGUEvaluationError(
@@ -173,12 +184,13 @@ def evaluate_gguf_artifact(
 
     # --- Physical evidence -------------------------------------------
     # Read only what the GGUF reader can justify: general.architecture.
-    try:
-        physical_evidence = read_architecture_evidence(physical_path)
-    except GGUFReadError as error:
-        raise GGUEvaluationError(
-            f"cannot read GGUF evidence from {physical_path}: {error}"
-        ) from error
+    if protected is None:
+        try:
+            physical_evidence = read_architecture_evidence(physical_path)
+        except GGUFReadError as error:
+            raise GGUEvaluationError(
+                f"cannot read GGUF evidence from {physical_path}: {error}"
+            ) from error
 
     runtime_artifact_evidence = None
     verified_load = None
@@ -207,6 +219,7 @@ def evaluate_gguf_artifact(
                 backend=canonical_backend,
                 device=device,
                 requested_device=runtime_device,
+                protected=protected,
             )
             observation = observe_artifact(target)
             if observation is not None:

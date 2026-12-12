@@ -11,9 +11,12 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterable
 
 from . import _generation_diagnostics as diagnostics
+from ._context_compaction import ContextCompaction
+from ._observed_chat_stream import STALL_SECONDS, StreamOutput
+from ._resident_context import RESIDENT_CONTEXT_MIN, resident_context_size_valid
 
 if TYPE_CHECKING:
     from .runtime_artifact_observer import VerifiedGGUFLoad
@@ -37,11 +40,24 @@ REASONING_MODES = ("model_default", "direct")
 class ProlongedChatPolicy:
     max_tokens: int
     reasoning_mode: str = "model_default"
+    resident_context_size: int | str | None = None
 
     def __post_init__(self) -> None:
         if type(self.max_tokens) is not int or not MIN_TOKENS <= self.max_tokens <= MAX_TOKENS:
             raise ValueError("Observed chat pilot requires a generation maximum from 1023 to 2048")
         _validate_reasoning_mode(self.reasoning_mode)
+        if self.resident_context_size is not None and (
+            self.reasoning_mode != "direct"
+            or (self.resident_context_size != "auto" and not resident_context_size_valid(self.resident_context_size))
+        ):
+            raise ValueError("Resident context requires Direct mode and 'auto' or a multiple of 256 from 16384 to 65536")
+
+    @property
+    def context_size(self) -> int:
+        size = self.resident_context_size
+        if size == "auto":
+            raise ValueError("Automatic resident context has not been selected")
+        return size if type(size) is int else EXPERIMENTAL_TARGET.slot
 
 
 @dataclass(frozen=True)
@@ -56,7 +72,7 @@ class _ExperimentalTarget:
     vendor: str = "8086"
     device_id: str = "e223"
     layers: int = 66
-    slot: int = 16384
+    slot: int = RESIDENT_CONTEXT_MIN
     model_id: str = "qwen3.8-27b"
     template_sha256: str = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
     # The launcher dynamically loads the HTTP parser and Jinja implementation.
@@ -76,7 +92,7 @@ def _validate_reasoning_mode(mode: str) -> None:
 
 def configure(
     max_tokens: int | None, timeout: int | None, legacy_timeout: int | None,
-    *, reasoning_mode: str = "model_default",
+    *, reasoning_mode: str = "model_default", resident_context_size: int | str | None = None,
 ) -> ProlongedChatPolicy | None:
     _validate_reasoning_mode(reasoning_mode)
     if max_tokens is None and timeout is None:
@@ -85,7 +101,7 @@ def configure(
         return None
     if max_tokens is None or type(timeout) is not int or timeout != OPERATION_SECONDS or legacy_timeout is not None:
         raise ValueError("Observed chat pilot requires both pilot options with a 240 second deadline and no FIX-003 timeout")
-    return ProlongedChatPolicy(max_tokens, reasoning_mode)
+    return ProlongedChatPolicy(max_tokens, reasoning_mode, resident_context_size)
 
 
 class ProlongedTurnError(RuntimeError):
@@ -104,9 +120,16 @@ class ProlongedTurn:
         self, started: float, release: Callable[[], None], quarantine: Callable[[], None],
         disconnected: Callable[[], bool], *, clock: Callable[[], float] | None = None,
         direct_policy: ProlongedChatPolicy | None = None,
+        stream: StreamOutput | None = None,
+        single_use: bool = False,
+        closing: Callable[[], bool] | None = None,
+        sanitize: Callable[[Callable[[], None], float], None] | None = None,
+        tools_required: bool = False,
+        discardable_turns: tuple[int, ...] = (),
     ) -> None:
         self._clock = time.monotonic if clock is None else clock
         self._direct_policy = direct_policy
+        self._tools_required = tools_required
         self._started = started
         self._end = started + OPERATION_SECONDS
         self._prep_end = started + _PREPARATION
@@ -120,20 +143,93 @@ class ProlongedTurn:
         self._renew_pending = False
         self._interrupt: Callable[[], None] | None = None
         self._release = release
+        self._sanitize = sanitize
         self._quarantine = quarantine
         self._disconnected = disconnected
+        self._stream = stream
+        self.single_use = single_use
+        self._closing = closing
+        self.input_tokens: int | None = None
+        self.discardable_turns = discardable_turns
+        self.context_compaction: ContextCompaction | None = None
+        self._request_digest: str | None = None
         self._workers = 0
         self._finished = False
         self._error: BaseException | None = None
         self._abort_end: float | None = None
         self._released = False
+        self.sanitized = False
         self._cleanup_reported = False
         self._attempt = diagnostics.capture_attempt()
+
+    @property
+    def streaming(self) -> bool:
+        return self._stream is not None
+
+    def _stream_check_locked(self) -> None:
+        self._check_locked()
+        if self._receipt is None or self._phase not in ("generation", "verification"):
+            raise ProlongedTurnError("verification", "verification_failed")
+        if self._disconnected():
+            raise ProlongedTurnError(self._phase, "client_disconnected")
+        self._check_locked()
+
+    def _stream_enqueue(self, frames: Iterable[tuple[str, bytes]]) -> None:
+        assert self._stream is not None
+        for kind, frame in frames:
+            with self._cv:
+                while True:
+                    self._stream_check_locked()
+                    if self._stream.offer(kind, frame, self._clock()):
+                        self._cv.notify_all()
+                        break
+                    self._cv.wait(0.05)
+
+    def stream_open(self) -> None:
+        assert self._stream is not None
+        self._stream_enqueue(self._stream.start_frames())
+
+    def stream_delta(self, text: str) -> None:
+        assert self._stream is not None
+        self._stream_enqueue(self._stream.delta_frames(text))
+
+    def stream_first_input(self) -> None:
+        assert self._stream is not None
+        with self._cv:
+            self._stream_check_locked()
+            self._stream.mark("first_delta_received_ms", self._clock())
+
+    def stream_drain(self) -> None:
+        assert self._stream is not None
+        with self._cv:
+            self._stream.sealed = True
+            while self._stream.pending:
+                self._stream_check_locked()
+                self._cv.wait(0.05)
+            self._stream_check_locked()
+
+    def _stream_pump_locked(self) -> bool:
+        if self._stream is None or not self._stream.pending:
+            return False
+        self._stream_check_locked()
+        now = self._clock()
+        last = self._stream.last_progress
+        if last is not None and now - last >= STALL_SECONDS:
+            raise ProlongedTurnError(self._phase, "stream_backpressure")
+        try:
+            sent = self._stream.pump(now)
+        except OSError:
+            raise ProlongedTurnError(self._phase, "client_disconnected") from None
+        if sent:
+            self._cv.notify_all()
+        return sent
 
     def _check_locked(self) -> None:
         now = self._clock()
         if self._finished:
             raise ProlongedTurnError(self._phase, "operation_revoked")
+        if self._closing is not None and self._closing():
+            raise ProlongedTurnError(self._phase, "cancelled")
         if now >= self._phase_end:
             reason = {"count": "count_timeout", "generation": "generation_timeout"}.get(self._phase, "operation_timeout")
             raise ProlongedTurnError(self._phase, reason)
@@ -151,19 +247,39 @@ class ProlongedTurn:
     def begin_count(self) -> float:
         with self._cv:
             self._check_locked()
+            if self._phase == "count":
+                return self._phase_end
             diagnostics.event("preparation", "completed", phase_ms=(self._clock() - self._started) * 1000)
             self._phase = "count"
             self._phase_end = min(self._clock() + 5, self._prep_end)
             return self._phase_end
 
+    def record_input_count(
+        self, count: int, *, request_digest: str | None = None, compaction: ContextCompaction | None = None,
+    ) -> None:
+        with self._cv:
+            self._check_locked()
+            if self._phase != "count" or self.input_tokens is not None:
+                raise ProlongedTurnError("count", "verification_failed")
+            self.input_tokens = count
+            self.context_compaction = compaction
+            self._request_digest = request_digest
+
     def verify_direct_policy(self, receipt: VerifiedGGUFLoad) -> None:
-        if receipt.direct_policy != self._direct_policy:
+        if receipt.direct_policy != self._direct_policy or (
+            self._tools_required and not getattr(receipt, "tools_enabled", False)
+        ):
             raise ProlongedTurnError("verification", "verification_failed")
 
-    def begin_exchange(self, receipt: VerifiedGGUFLoad, renew: Callable[[], VerifiedGGUFLoad]) -> float:
+    def begin_exchange(
+        self, receipt: VerifiedGGUFLoad, renew: Callable[[], VerifiedGGUFLoad], *,
+        request_digest: str | None = None,
+    ) -> float:
         with self._cv:
             self._check_locked()
             self.verify_direct_policy(receipt)
+            if self._request_digest != request_digest:
+                raise ProlongedTurnError("verification", "verification_failed")
             now = self._clock()
             if not 0 <= now - receipt.observed_at <= _INITIAL_EVIDENCE_AGE:
                 raise ProlongedTurnError("verification", "authorization_expired")
@@ -216,8 +332,12 @@ class ProlongedTurn:
             self._check_locked()
             if self._phase != "verification" or self._renew_pending or self._receipt is not receipt:
                 raise ProlongedTurnError("verification", "verification_failed")
+            if self._stream is not None and (not self._stream.sealed or self._stream.pending):
+                raise ProlongedTurnError("verification", "verification_failed")
             commit()
             self._finished = True
+            if self.single_use:
+                self._start_cleanup_locked(success=True)
             self._cv.notify_all()
 
     def reject_context(self, error: BaseException, restore: Callable[[], None]) -> None:
@@ -229,6 +349,8 @@ class ProlongedTurn:
             restore()
             self._error = error
             self._finished = True
+            if self.single_use:
+                self._start_cleanup_locked()
             self._cv.notify_all()
 
     def _worker(self, name: str, work: Callable[[], None]) -> None:
@@ -258,6 +380,43 @@ class ProlongedTurn:
             with self._cv:
                 self._released = True
 
+    def _sanitize_success(self) -> None:
+        assert self._abort_end is not None and self._sanitize is not None
+        end = self._abort_end
+
+        def check() -> None:
+            if (self._clock() >= end or self._disconnected()
+                or (self._closing is not None and self._closing())):
+                raise ProlongedTurnError("cleanup", "cleanup_unconfirmed")
+
+        try:
+            with self._cv:
+                # This worker itself holds one count. All prior workers must
+                # have dropped theirs before a native control can be sent.
+                while self._workers > 1:
+                    check()
+                    self._cv.wait(min(0.05, max(0, end - self._clock())))
+            check()
+            self._sanitize(check, end)
+            with self._cv:
+                check()
+                self.sanitized = True
+        except BaseException:
+            with diagnostics.use_attempt(self._attempt):
+                diagnostics.event("cleanup", "failure", "cleanup_failed")
+            self._stop()
+
+    def _start_cleanup_locked(self, *, success: bool = False) -> None:
+        if self._abort_end is None:
+            self._abort_end = min(self._clock() + _CLEANUP, self._end - EGRESS)
+        try:
+            if success and self._sanitize is not None:
+                self._worker("gguf-pilot-sanitize", self._sanitize_success)
+            else:
+                self._worker("gguf-pilot-cleanup", self._stop)
+        except BaseException:
+            self._quarantine()
+
     def revoke(self, error: BaseException, claim: Callable[[], bool] | None = None) -> bool:
         with self._cv:
             if self._finished or (claim is not None and not claim()):
@@ -265,16 +424,15 @@ class ProlongedTurn:
             self._finished = True
             self._error = error
             self._abort_end = min(self._clock() + _CLEANUP, self._end - EGRESS)
+            if self._stream is not None:
+                self._stream.discard()
             phase = error.phase if isinstance(error, ProlongedTurnError) else self._phase
             reason = error.reason if isinstance(error, ProlongedTurnError) else (
                 "verification_failed" if phase in ("preparation", "verification") else "internal_error"
             )
             with diagnostics.use_attempt(self._attempt):
                 report = diagnostics.claim_failure(reason)
-            try:
-                self._worker("gguf-pilot-cleanup", self._stop)
-            except BaseException:
-                self._quarantine()
+            self._start_cleanup_locked()
             if self._interrupt is not None:
                 try:
                     self._interrupt()
@@ -292,14 +450,15 @@ class ProlongedTurn:
                 return False
             while self._workers and self._clock() < self._abort_end:
                 self._cv.wait(min(0.05, max(0, self._abort_end - self._clock())))
-            if self._workers or not self._released:
+            cleaned = self._released or self.sanitized
+            if self._workers or not cleaned:
                 self._quarantine()
                 if not self._cleanup_reported:
                     self._cleanup_reported = True
                     reason = "workers_quarantined" if self._released else "cleanup_unconfirmed"
                     with diagnostics.use_attempt(self._attempt):
                         diagnostics.event("cleanup", "failure", reason)
-            return self._released
+            return cleaned and (not self.single_use or not self._workers)
 
     def _renew_evidence(self) -> None:
         try:
@@ -319,6 +478,7 @@ class ProlongedTurn:
                     and successor._artifact_identity == previous._artifact_identity
                     and successor._executable_identity == previous._executable_identity
                     and successor.direct_policy == previous.direct_policy
+                    and getattr(successor, "tools_enabled", False) == getattr(previous, "tools_enabled", False)
                 ):
                     raise ProlongedTurnError("renewal", "renewal_failed")
                 self._receipt = successor
@@ -339,6 +499,8 @@ class ProlongedTurn:
 
         with self._cv:
             try:
+                if self.single_use:
+                    self.check(client=True)
                 if not self._finished:
                     self._worker("gguf-pilot-turn", execute)
                 while not self._finished:
@@ -349,7 +511,7 @@ class ProlongedTurn:
                         self._renew_at = None
                         self._renew_pending = True
                         self._worker("gguf-pilot-renewal", self._renew_evidence)
-                    self._cv.wait(0.05)
+                    self._cv.wait(0.001 if self._stream_pump_locked() else 0.05)
             except ProlongedTurnError as error:
                 self.revoke(error)
             except BaseException:

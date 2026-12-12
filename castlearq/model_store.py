@@ -34,6 +34,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ._verity import ProtectedGGUF
 from .compatibility import default_config_path
 from .gguf_reader import GGUFReadError, read_architecture_evidence
 from .models import ArtifactSpec, ArtifactState
@@ -210,14 +211,20 @@ def legacy_store_notice(resolution: ModelStoreResolution) -> str | None:
 
 
 class ModelStore:
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(self, root: Path | None = None, *, protected_gguf: ProtectedGGUF | None = None) -> None:
         self.root = (root or default_models_directory()).expanduser()
+        self.protected_gguf = protected_gguf
 
     def list_artifacts(self, *, verify: bool = False) -> list[StoredArtifact]:
         if not self.root.exists():
             return []
         entries: list[StoredArtifact] = []
-        for manifest_path in sorted(self.root.glob("*/ */manifest.json".replace(" ", ""))):
+        manifests = (
+            (self.protected_gguf.path.with_name("manifest.json"),)
+            if self.protected_gguf is not None
+            else sorted(self.root.glob("*/*/manifest.json"))
+        )
+        for manifest_path in manifests:
             entries.append(self.inspect_manifest(manifest_path, verify=verify))
         return entries
 
@@ -482,7 +489,11 @@ class ModelStore:
         try:
             safe_manifest = self._safe_existing_path(manifest_path)
             self._reject_symlink_components(safe_manifest)
-            payload = json.loads(safe_manifest.read_text(encoding="utf-8"))
+            payload = (
+                self.protected_gguf.manifest(safe_manifest)
+                if self.protected_gguf is not None
+                else json.loads(safe_manifest.read_text(encoding="utf-8"))
+            )
             artifact = _artifact_from_payload(payload)
             file_path = self._safe_existing_path(
                 safe_manifest.parent / self._safe_filename(artifact.filename)
@@ -508,6 +519,11 @@ class ModelStore:
                 return StoredArtifact(
                     artifact, ArtifactState.FAILED, safe_manifest, "GGUF format and backend disagree"
                 )
+            if verify and self.protected_gguf is not None:
+                if self._artifact_directory(artifact).absolute() / artifact.filename != file_path:
+                    raise UnsafePathError("fs-verity artifact is outside its managed location")
+                self.protected_gguf.verify_manifest(file_path, artifact)
+                return StoredArtifact(artifact, ArtifactState.VERIFIED, safe_manifest)
             association_problem = None
             if declared_gguf and artifact.backend is None:
                 # Older imports recorded a content ID, while older downloads

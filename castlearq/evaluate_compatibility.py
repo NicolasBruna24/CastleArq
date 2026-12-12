@@ -21,6 +21,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ._verity import ProtectedGGUF
 from .admission import EvaluationAdmission
 from .application_wiring import compose_and_integrate
 from .compatibility_knowledge import KnowledgeRegistry, KnowledgeScope
@@ -289,6 +290,7 @@ def evaluate_model_compatibility(
     # Keep the declared format on the artifact for the strict evaluation.
     is_gguf = (resolved.artifact.format or "").strip().lower() == "gguf"
     if is_gguf:
+        protected = getattr(store, "protected_gguf", None)
         try:
             gguf_eval = evaluate_gguf_artifact(
                 resolved,
@@ -302,6 +304,7 @@ def evaluate_model_compatibility(
                 runtime_artifact_device=deps.runtime_artifact_device,
                 runtime_device=deps.runtime_device,
                 runtime_backend_evidence=deps.runtime_backend_evidence,
+                **({"protected": protected} if isinstance(protected, ProtectedGGUF) else {}),
             )
         except (GGUEvaluationError, RuntimeObservationError, OSError) as error:
             return _blocked(

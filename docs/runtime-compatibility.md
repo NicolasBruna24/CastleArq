@@ -36,6 +36,14 @@ The proven artifact is `Qwen3.8-27B-Q4_K_M.gguf`, with content and artifact ID `
 
 Core supplements its architecture knowledge for that evaluation after a positive verified Vulkan load on the pinned executable, with the exact GGUF architecture and initialized backend. The configured PCI destination and plugin must also pass verification. A filename, a readiness response alone, or a matching version string on another executable leaves the required architecture evidence unresolved. The declaration preserves explicit negative knowledge and all other admission checks. Other Qwen families, CPU for this artifact, other builds and larger contexts remain outside this validation.
 
+## Experimental resident and client evidence
+
+The Direct resident pilot with this Qwen3.8-27B GGUF, build 10666 and Arc Pro B70 achieved 66/66 offload at 16,384 effective tokens. The scoped evidence covers native SSE, the loopback OpenAI-style adapter, consecutive resident turns with confirmation and sanitation, and authenticated reoffer. The JavaScript SDK exercised structured tool calling with controlled fixtures. Continue was validated for textual chat. Cline V23 remains pending. These results apply to the recorded profiles and clients.
+
+The protected fs-verity path retained four independent integrity checks. In the one-turn-per-strategy comparison, authenticated reoffer took 30.764 seconds with full SHA-256 and 1.069 seconds with fs-verity. The selected path avoided 14 full reads in the compared sequence. The two arms ran in separate campaigns, with different storage and without matching cache or temperature conditions. These results describe infrastructure latency. Model generation time was essentially unchanged in that comparison.
+
+Selective compaction was confirmed across two turns at 16,384 tokens. It omits client-authorized rounds with information loss and no semantic summary. Larger contexts and end-to-end automatic mode remain unvalidated in real use. BUG-002 remains open and the cause of the historical P2 rejection is undetermined. See the [experimental HTTP profile](http-api.md#experimental-openai-adapter).
+
 ## OpenVINO GPU exposure
 
 OpenVINO GPU is **experimental and outside the recommended public support scope**. Core requires an explicit `GPU` selection to use that device, isolates the IR precompile in the R2 helper and keeps admission and final destination checks in Core. Failure, timeout or contradictory evidence deny the operation. There is no silent CPU fallback. The tested GPU stack used OpenVINO 2026.4.1, GenAI 2026.4.1.0, Tokenizers 2026.4.1.0, Intel OpenCL ICD 26.27.39122.14-1 and Mesa 26.2.4.

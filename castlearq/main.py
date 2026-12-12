@@ -24,10 +24,14 @@ import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+from ._verity import ProtectedGGUF
 from .api import APIConfigurationError, serve
-from ._prolonged_chat import EXPERIMENTAL_TARGET, REASONING_MODES, configure as configure_prolonged_chat
+from ._prolonged_chat import (
+    EXPERIMENTAL_TARGET, MAX_TOKENS as _OBSERVED_PILOT_MAX_TOKENS, REASONING_MODES,
+    configure as configure_prolonged_chat,
+)
 from .runtime_artifact_observer import (
-    LlamaServerLoadObserver, RuntimeObservationError, ServerVulkanTarget,
+    LlamaServerLoadObserver, OBSERVED_CHAT_DEFAULT_TOKENS, RuntimeObservationError, ServerVulkanTarget,
     validate_observed_chat_generation_timeout,
 )
 from .run_service import (
@@ -3255,6 +3259,12 @@ def serve_command(
     observed_chat_max_generation_tokens: int | None = None,
     observed_chat_operation_timeout_seconds: int | None = None,
     observed_chat_reasoning_mode: str = "model_default",
+    openai_compatible: bool = False,
+    openai_resident: bool = False,
+    openai_resident_context_size: int | str | None = None,
+    openai_tools: bool = False,
+    openai_default_max_tokens: int | None = None,
+    openai_verity_registration: tuple[str, str] | None = None,
 ) -> int:
     """Start the HTTP API server (loopback-only).
 
@@ -3289,12 +3299,28 @@ def serve_command(
     """
     host = host or "127.0.0.1"
     port = 8000 if port is None else port
+    if openai_resident and (not openai_compatible or observed_chat_reasoning_mode != "direct"):
+        print("--openai-resident requires --openai-compatible and --observed-chat-reasoning-mode direct", file=sys.stderr)
+        return 2
+    if openai_resident_context_size is not None and not openai_resident:
+        print("--openai-resident-context-size requires --openai-resident", file=sys.stderr)
+        return 2
+    if openai_tools and (not openai_compatible or observed_chat_reasoning_mode != "direct"):
+        print("--openai-tools requires --openai-compatible and --observed-chat-reasoning-mode direct", file=sys.stderr)
+        return 2
+    if openai_verity_registration is not None and not openai_resident:
+        print("--openai-verity-registration requires --openai-resident", file=sys.stderr)
+        return 2
+    if openai_default_max_tokens is not None and not openai_compatible:
+        print("--openai-default-max-tokens requires --openai-compatible", file=sys.stderr)
+        return 2
     if (
-        type(observed_chat_reasoning_mode) is str and observed_chat_reasoning_mode == "model_default"
+        not openai_compatible and type(observed_chat_reasoning_mode) is str and observed_chat_reasoning_mode == "model_default"
         and all(value is None for value in (
             llama_server, llama_server_sha256, observed_content_id, observed_vulkan,
             observed_chat_generation_timeout_seconds, observed_chat_max_message_bytes,
             observed_chat_max_generation_tokens, observed_chat_operation_timeout_seconds,
+            openai_default_max_tokens,
         ))
     ):
         return serve(host=host, port=port, model_store=model_store)
@@ -3307,10 +3333,23 @@ def serve_command(
         print("serve requires SHA-256 hex digests for --llama-server-sha256 and --observed-content-id", file=sys.stderr)
         return 2
     try:
+        if openai_compatible:
+            from ._openai_compat import credential_digest
+
+            openai_key = os.environ.get("CASTLEARQ_OPENAI_API_KEY")
+            credential_digest(openai_key)
         pilot = configure_prolonged_chat(
             observed_chat_max_generation_tokens, observed_chat_operation_timeout_seconds,
             observed_chat_generation_timeout_seconds, reasoning_mode=observed_chat_reasoning_mode,
+            resident_context_size=openai_resident_context_size,
         )
+        if openai_compatible and pilot is None:
+            raise ValueError("OpenAI-compatible mode requires the observed GGUF pilot")
+        if openai_default_max_tokens is not None:
+            from ._openai_compat import validate_openai_default_max_tokens
+
+            assert pilot is not None
+            validate_openai_default_max_tokens(openai_default_max_tokens, ceiling=pilot.max_tokens)
         if pilot is not None:
             pinned = EXPERIMENTAL_TARGET
             if (
@@ -3343,11 +3382,20 @@ def serve_command(
                 f"Observed GGUF chat generation timeout: {observer.chat_generation_timeout_seconds} seconds",
                 file=sys.stderr,
             )
+        protected = None
+        if openai_verity_registration is not None:
+            registration_path, registration_digest = openai_verity_registration
+            protected = ProtectedGGUF(Path(registration_path), registration_digest)
         return serve(
             host=host, port=port, model_store=model_store,
             server_load_observer=observer, observed_content_id=observed_content_id.lower(),
             observed_chat_max_message_bytes=message_limit,
             **({"pilot_policy": pilot} if pilot is not None else {}),
+            **({"openai_compatible": True, "openai_key": openai_key} if openai_compatible else {}),
+            **({"openai_resident": True} if openai_resident else {}),
+            **({"openai_tools": True} if openai_tools else {}),
+            **({"openai_default_max_tokens": openai_default_max_tokens} if openai_default_max_tokens is not None else {}),
+            **({"protected_gguf": protected} if protected is not None else {}),
         )
     except (RuntimeObservationError, APIConfigurationError, OSError, ValueError) as error:
         print(f"Cannot start configured serve: {error}", file=sys.stderr)
@@ -3602,6 +3650,28 @@ def main() -> int:
     parser.add_argument("--llama-server", help="absolute path to the observed llama-server executable for serve")
     parser.add_argument("--llama-server-sha256", help="expected SHA-256 of --llama-server")
     parser.add_argument("--observed-content-id", help="GGUF SHA-256 eligible for observed execution in serve")
+    parser.add_argument("--openai-compatible", action="store_true", default=None,
+                        help="serve the experimental loopback Chat Completions adapter")
+    parser.add_argument(
+        "--openai-verity-registration", nargs=2, metavar=("RECORD", "RECORD_SHA256"),
+        help="explicitly require fs-verity for the Direct resident model using a pinned local registration",
+    )
+    parser.add_argument("--openai-resident", action="store_true", default=None,
+                        help="opt in to sequential resident reuse for the Direct OpenAI adapter")
+    parser.add_argument(
+        "--openai-resident-context-size", metavar="TOKENS|auto",
+        type=lambda value: value if value == "auto" else int(value),
+        help="select the Direct resident slot context (16384 by default, up to 65536 in steps of 256, or auto)",
+    )
+    parser.add_argument("--openai-tools", action="store_true", default=None,
+                        help="opt in to the minimal experimental tool calling contract on the Direct OpenAI adapter")
+    parser.add_argument(
+        "--openai-default-max-tokens", metavar="N",
+        help=(
+            "default generation budget when OpenAI Chat Completions requests omit max_tokens "
+            f"and max_completion_tokens (1 to {_OBSERVED_PILOT_MAX_TOKENS}, default: {OBSERVED_CHAT_DEFAULT_TOKENS})"
+        ),
+    )
     parser.add_argument(
         "--observed-chat-generation-timeout-seconds", metavar="N",
         help="generation timeout for observed GGUF chat in serve (45 to 75 seconds, default: 45)",
@@ -3902,7 +3972,8 @@ def main() -> int:
         "host", "port", "llama_server", "llama_server_sha256", "observed_content_id",
         "observed_chat_generation_timeout_seconds", "observed_chat_max_message_bytes",
         "observed_chat_max_generation_tokens", "observed_chat_operation_timeout_seconds",
-        "observed_chat_reasoning_mode",
+        "observed_chat_reasoning_mode", "openai_compatible", "openai_resident", "openai_tools",
+        "openai_default_max_tokens", "openai_verity_registration", "openai_resident_context_size",
     ):
         if getattr(args, flag) is not None and args.command != "serve":
             parser.error(f"--{flag.replace('_', '-')} is not valid for command '{args.command}'")
@@ -3919,6 +3990,12 @@ def main() -> int:
         if not re.fullmatch(r"[0-9]{1,5}", raw_limit):
             parser.error("--observed-chat-max-message-bytes requires an ASCII integer")
         observed_message_limit = int(raw_limit)
+    openai_default_tokens = None
+    if args.openai_default_max_tokens is not None:
+        raw_openai_default = args.openai_default_max_tokens
+        if not re.fullmatch(r"[0-9]{1,4}", raw_openai_default):
+            parser.error("--openai-default-max-tokens requires an ASCII integer")
+        openai_default_tokens = int(raw_openai_default)
     # B9.99 (B3): the admitted-model options belong to the admitted command
     # only. Dashes in argparse map to underscores in `args`.
     for flag in (
@@ -4131,6 +4208,14 @@ def main() -> int:
             observed_chat_max_generation_tokens=args.observed_chat_max_generation_tokens,
             observed_chat_operation_timeout_seconds=args.observed_chat_operation_timeout_seconds,
             observed_chat_reasoning_mode=args.observed_chat_reasoning_mode or "model_default",
+            **({"openai_compatible": True} if args.openai_compatible else {}),
+            **({"openai_resident": True} if args.openai_resident else {}),
+            **({"openai_resident_context_size": args.openai_resident_context_size}
+               if args.openai_resident_context_size is not None else {}),
+            **({"openai_tools": True} if args.openai_tools else {}),
+            **({"openai_default_max_tokens": openai_default_tokens} if openai_default_tokens is not None else {}),
+            **({"openai_verity_registration": tuple(args.openai_verity_registration)}
+               if args.openai_verity_registration else {}),
         )
     elif args.command == "admitted":
         return _admitted_command(
