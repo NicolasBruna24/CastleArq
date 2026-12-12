@@ -93,11 +93,11 @@ def test_explicit_default_without_pilot_matches_an_unconfigured_server():
 
 def open_pilot(
     runtime, monkeypatch, *, layers="66/66", requested=16384, good_pin=True, max_message_bytes=4096,
-    reasoning_mode="model_default", create=True, evidence_issue=None, body_overrides=None,
+    reasoning_mode="model_default", create=True, evidence_issue=None, body_overrides=None, model_context=16384,
 ):
     runtime.artifact.write_bytes(gguf_header("qwen35"))
     handler, registry, server = runtime.persistent_fixture(
-        vulkan=True, slot_context=requested, model_context=16384,
+        vulkan=True, slot_context=requested, model_context=model_context,
         pilot_policy=pilot.ProlongedChatPolicy(2048, reasoning_mode),
         observed_chat_max_message_bytes=max_message_bytes, context_metadata_key=b"qwen35.context_length",
     )

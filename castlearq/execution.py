@@ -26,6 +26,7 @@ import stat
 from datetime import datetime
 from pathlib import Path
 
+from ._verity import ProtectedGGUF, VerityError
 from .downloads.inspection import ArtifactFilesystemInspector, ArtifactFilesystemState
 from .model_store import ModelStore, UnsafePathError
 from .models import ArtifactSpec
@@ -485,9 +486,11 @@ class ArtifactExecutionPreflight:
                     PreflightErrorCode.INVALID_ARTIFACT,
                     "Final artifact is not a regular file",
                 )
-            final_fd = os.open(
-                filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=artifact_fd
-            )
+            protected = getattr(self.model_store, "protected_gguf", None)
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            if isinstance(protected, ProtectedGGUF):
+                flags |= os.O_NONBLOCK
+            final_fd = os.open(filename, flags, dir_fd=artifact_fd)
             file_info = os.fstat(final_fd)
             actual_size = file_info.st_size
             size_verified = artifact.size_bytes is not None
@@ -496,6 +499,16 @@ class ArtifactExecutionPreflight:
                     PreflightErrorCode.SIZE_MISMATCH,
                     "Final artifact size differs from ArtifactSpec",
                 )
+            if isinstance(protected, ProtectedGGUF):
+                path = self.model_store._artifact_directory(artifact) / filename
+                try:
+                    protected.check_manifest(artifact)
+                    protected.verify_fd(final_fd, path.absolute(), artifact.content_id)
+                except VerityError:
+                    raise ArtifactPreflightError(
+                        PreflightErrorCode.CHECKSUM_MISMATCH, "fs-verity execution preflight rejected"
+                    ) from None
+                return ExecutableArtifact(artifact, path, size_verified, checksum_verified=True)
             # content_id is the local content identity; sha256 is an
             # independent declaration. Either can verify the observed bytes.
             identifiers_present = []

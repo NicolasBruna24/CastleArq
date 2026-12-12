@@ -12,10 +12,10 @@ execution against that runtime.
 Core also manages local OpenVINO models. The project is independent and focuses
 on tested Intel hardware.
 
-> **Version note.** This source declares Core `0.8.0` and is being validated
+> **Version note.** This source declares Core `0.9.0` and is being validated
 > as a local candidate. Publication status is tracked separately. Identify it
 > by its source revisions, package versions and package hashes. The
-> [0.8.0 changelog](CHANGELOG.md#080) records the scope and known limitations.
+> [0.9.0 changelog](CHANGELOG.md#090) records the scope and known limitations.
 
 The scope proposed here is independent Core. Desktop remains a private
 candidate pending its Qt stability blocker.
@@ -89,12 +89,12 @@ wheel or sdist with its `SHA256SUMS`.
 sha256sum -c SHA256SUMS
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index ./castlearq-0.8.0-py3-none-any.whl
+python -m pip install --no-index ./castlearq-0.9.0-py3-none-any.whl
 python -m pip check
 castlearq --version
 ```
 
-For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools and wheel, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.8.0.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the initial public scope.
+For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.9.0.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the public scope.
 
 Use `castlearq store` to inspect the active ModelStore. To isolate an import and its executions, supply the same absolute `--model-store PATH` to each command. Without it, Core looks at the configured model directory, XDG storage and the documented legacy fallback. Verify that enough disk space is available for a managed copy of the model.
 
@@ -103,8 +103,12 @@ Use `castlearq store` to inspect the active ModelStore. To isolate an import and
 Observed GGUF CPU, observed GGUF Vulkan with the tested build and device, and OpenVINO CPU are the recommended profiles. OpenVINO GPU remains experimental outside supported public scope. GGUF context and destination offers depend on the selected artifact and runtime. All execution requests are subject to admission. See the [capability matrix](docs/runtime-compatibility.md).
 
 Observed GGUF chat retains its Legacy defaults. Expanded messages are an
-independent opt-in. Prolonged generation and `direct` reasoning are experimental
-opt-ins for the verified pilot profile. See the [HTTP configuration guide](docs/http-api.md#observed-gguf-chat-configuration).
+independent opt-in. The verified pilot profile offers experimental prolonged
+generation, `direct` reasoning, and native SSE. A separate opt-in enables the
+local OpenAI-style adapter. Resident reuse, bounded tool calling, fs-verity,
+automatic context selection and selective context compaction remain experimental.
+The accredited resident context is 16,384 tokens. See the
+[HTTP configuration guide](docs/http-api.md#experimental-openai-adapter).
 
 ## Runtime setup
 
@@ -600,7 +604,7 @@ demonstrably failed.* It does not mean *this model will run well*.
 
 ## HTTP API
 
-Core exposes local health, catalog, managed inventory, inference and live sessions. See the [HTTP contract](docs/http-api.md) for request examples, restoration, cancellation and error codes. Use the service on loopback with trusted local clients. The current service has no authentication or TLS.
+Core exposes local health, catalog, managed inventory, inference and live sessions. Use the native service on loopback with trusted local clients. It runs without authentication or TLS. The experimental OpenAI adapter uses a local Bearer token over loopback HTTP. See the [HTTP contract](docs/http-api.md) for configuration, request examples, restoration and cancellation.
 
 Loopback binding limits network exposure. **Execution policy** applies the same
 strict evaluation admission as `execute`. A denied request returns HTTP 403.
@@ -918,7 +922,7 @@ checkout is not required to use the installed package. Native OpenVINO
 tests require the applicable SDK, model and explicit
 `CASTLEARQ_OPENVINO_CPU_IT=1` or `CASTLEARQ_OPENVINO_GPU_IT=1`.
 
-The proposed Core-only publication workflow requires successful Core CI and exact wheel and sdist byte matches for the tagged commit. Coordinated publication also requires paired Desktop evidence. See [contribution and maintenance policy](CONTRIBUTING.md).
+GitHub Releases is the primary Core distribution channel for 0.9.0. The Core-only PyPI workflow requires successful Core CI and exact wheel and sdist byte matches for the tagged commit. A DEB requires a separately verified build. See [contribution and maintenance policy](CONTRIBUTING.md).
 
 **CastleArq is developed by [Nicolás Bruna](https://www.nicobrunaf.dev/projects/castlearq/).**
 

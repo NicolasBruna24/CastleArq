@@ -1,5 +1,44 @@
 # CastleArq Core changelog
 
+## 0.9.0
+
+The Linux CLI, native HTTP service, managed inventory and execution admission
+retain their existing defaults. Legacy remains the default profile.
+
+### Experimental opt-ins
+
+- Native observed GGUF sessions can stream SSE. A separate OpenAI-style
+  loopback adapter authenticates requests with a local Bearer token. Direct
+  resident mode keeps one verified slot and sanitizes it before reoffer.
+- Bounded tool calling supports a single structured call and continuation
+  with a client-supplied result. Core validates the exchange and leaves
+  dispatch to the client. The SDK and controlled fixtures were exercised.
+  Continue has scoped evidence for textual chat. Cline V23 remains pending.
+- Resident fs-verity can replace repeated full-file hashing for an enrolled
+  artifact, while preserving the four independent integrity checks. Full
+  SHA-256 remains the default strategy. The protected measurement compared
+  one turn per strategy on the pinned profile.
+- Resident context is configurable. The automatic selector uses native
+  memory estimates, and Core requires runtime confirmation of the requested
+  slot before offering the model. The 16,384-token default is the largest
+  effective context accredited. Larger contexts and end-to-end automatic
+  selection lack real validation.
+- In the resident adapter, a client can authorize omission of selected old
+  rounds when the original request exceeds the context budget. Core recounts
+  the retained input and leaves the client's original history intact. Omission
+  loses information and provides no semantic summary. Two consecutive turns
+  were verified at 16,384 tokens, with 14,335 tokens available for input when
+  reserving 2,048 for output and one for the protocol.
+
+### Scope and limitations
+
+The resident campaign used Qwen3.8-27B Q4_K_M, llama-server build 10666 and
+Vulkan0 on Intel Arc Pro B70 with 66/66 offload. General compatibility with
+OpenAI clients, other models and other hardware has not been established.
+BUG-002 remains open. The historical cause of the P2 rejection remains
+undetermined. See the [HTTP contract](docs/http-api.md) and
+[runtime evidence](docs/runtime-compatibility.md).
+
 ## 0.8.0
 
 Source candidate with frozen functional scope. Legacy remains the default.

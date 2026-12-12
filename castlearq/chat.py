@@ -43,7 +43,9 @@ from typing import Callable
 
 from . import _generation_diagnostics as generation_diagnostics
 from ._generation_diagnostics import Restriction
-from ._prolonged_chat import EXPERIMENTAL_TARGET, ProlongedChatPolicy, ProlongedTurn, ProlongedTurnError
+from ._observed_chat_stream import StreamOutput, StreamProtocolError, _TOOL_ID_RE, _TOOL_NAME_RE
+from ._context_compaction import ContextCompaction
+from ._prolonged_chat import ProlongedChatPolicy, ProlongedTurn, ProlongedTurnError
 from .execute_model import ExecuteAdmissionDeniedError, ExecutePreparationError
 from .execution import ExecutableArtifact, ExecutionTarget, RuntimeMetrics, RuntimeMetricSource
 from .execution_preparation import AdmissionDeniedError
@@ -56,10 +58,10 @@ from .openvino_resolution import OpenVINOArtifactIdentity
 from .resolver import ModelArtifactResolutionError
 from .runtime_artifact_observer import (
     ChatMessages, OBSERVED_CHAT_DEFAULT_TOKENS, OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
-    RuntimeContextLimitError, RuntimeObservationError, VerifiedGGUFLoad, _record_observed_output,
-    _observed_chat_choice,
-    observed_chat_generation_timing, observed_chat_output,
-    observed_chat_max_tokens, validate_observed_chat_generation_timeout,
+    RuntimeContextLimitError, RuntimeObservationError, StructuredChatPayload, VerifiedGGUFLoad,
+    _observed_chat_choice, _record_observed_output,
+    observed_chat_generation_timing, observed_chat_max_tokens, observed_chat_output,
+    validate_observed_chat_generation_timeout,
 )
 from .runtime_metrics import parse_llama_human_output
 from .runtimes import RuntimeCapability
@@ -102,6 +104,52 @@ class ChatTurn:
     assistant: str
     chunks: tuple[str, ...] = ()
     metrics: RuntimeMetrics | None = None
+    context_compaction: ContextCompaction | None = None
+
+
+@dataclass(frozen=True)
+class ValidatedToolCall:
+    """One validated structured function call produced by the observed runtime."""
+
+    id: str
+    name: str
+    arguments: str
+    type: str = "function"
+
+    def __post_init__(self) -> None:
+        if (
+            self.type != "function"
+            or not isinstance(self.id, str) or not _TOOL_ID_RE.fullmatch(self.id)
+            or not isinstance(self.name, str) or not _TOOL_NAME_RE.fullmatch(self.name)
+            or not isinstance(self.arguments, str)
+        ):
+            raise ValueError("Invalid validated tool call")
+
+
+@dataclass(frozen=True)
+class StructuredChatTurn:
+    """Terminal result of one client-managed structured OpenAI turn."""
+
+    assistant: str | None
+    tool_calls: tuple[ValidatedToolCall, ...]
+    finish_reason: str
+    metrics: RuntimeMetrics
+    context_compaction: ContextCompaction | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.metrics is None or self.metrics.input_tokens is None
+            or self.metrics.generated_tokens is None
+        ):
+            raise ValueError("Structured turn requires native token metrics")
+        if self.finish_reason == "tool_calls":
+            if self.assistant is not None or len(self.tool_calls) != 1 or not isinstance(self.tool_calls[0], ValidatedToolCall):
+                raise ValueError("Invalid tool_calls structured turn")
+        elif self.finish_reason == "stop":
+            if not isinstance(self.assistant, str) or not self.assistant.strip() or self.tool_calls:
+                raise ValueError("Invalid stop structured turn")
+        else:
+            raise ValueError("Unsupported structured finish_reason")
 
 
 ChunkCallback = Callable[[str], None]
@@ -183,6 +231,8 @@ class ObservedLlamaServerChatSession(ChatSession):
         max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
         pilot_policy: ProlongedChatPolicy | None = None,
         quarantine: Callable[[], None] | None = None,
+        client_managed: bool = False,
+        sanitize: Callable[[Callable[[], None], float], None] | None = None,
     ) -> None:
         self._generation_timeout_seconds = validate_observed_chat_generation_timeout(
             generation_timeout_seconds,
@@ -195,7 +245,8 @@ class ObservedLlamaServerChatSession(ChatSession):
         self.context_size = context_size
         self.max_generation_tokens = observed_chat_max_tokens(context_tokens)
         if pilot_policy is not None and (
-            context_size != EXPERIMENTAL_TARGET.slot or context_tokens != context_size or quarantine is None
+            context_size != pilot_policy.context_size or context_tokens != context_size or quarantine is None
+            or (pilot_policy.resident_context_size is not None and not client_managed)
             or generation_timeout_seconds != OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS
         ):
             raise ValueError("Observed GGUF pilot requires its verified slot and cleanup policy")
@@ -203,6 +254,14 @@ class ObservedLlamaServerChatSession(ChatSession):
         self._quarantine = quarantine
         self._pilot_operation: ProlongedTurn | None = None
         self._pilot_cleanup_unconfirmed = False
+        if client_managed and (pilot_policy is None or initial_turns):
+            raise ValueError("A client-managed turn needs an empty pilot session")
+        self._client_managed = client_managed
+        if sanitize is not None and not client_managed:
+            raise ValueError("Resident sanitation requires a private client-managed turn")
+        self._sanitize = sanitize
+        self._retired = False
+        self._sanitized = False
         if pilot_policy is not None:
             self.max_generation_tokens = pilot_policy.max_tokens
         self._turns = list(initial_turns)
@@ -229,13 +288,24 @@ class ObservedLlamaServerChatSession(ChatSession):
     def send(
         self, prompt: str, *, operation_id: str | None = None, max_tokens: int | None = None,
         started: float | None = None, disconnected: Callable[[], bool] | None = None,
+        _stream: StreamOutput | None = None,
+        _messages: ChatMessages | None = None,
+        _discardable_turns: tuple[int, ...] = (),
+        _closing: Callable[[], bool] | None = None,
+        _measure: Callable[[str, float], None] | None = None,
     ) -> ChatTurn:
+        if self._client_managed != (_messages is not None):
+            raise ChatSessionConfigError("The request does not own this session's history")
+        if _discardable_turns and self._sanitize is None:
+            raise ChatSessionConfigError("Context compaction requires a resident session")
         limit = self.max_tokens if max_tokens is None else max_tokens
         if type(limit) is not int or not 1 <= limit <= self.max_generation_tokens:
             raise ChatTokenLimitError(
                 f"max_tokens must be an integer between 1 and {self.max_generation_tokens} for this session"
             )
         pilot = None
+        if _stream is not None and (self._pilot_policy is None or _stream.operation_id != operation_id):
+            raise ChatSessionConfigError("Streaming requires this operation's observed GGUF pilot")
         if self._pilot_policy is not None:
             try:
                 parsed_id = UUID(operation_id) if isinstance(operation_id, str) else None
@@ -248,10 +318,15 @@ class ObservedLlamaServerChatSession(ChatSession):
                 time.monotonic() if started is None else started,
                 self._release_runtime, self._quarantine, disconnected or (lambda: False),
                 direct_policy=self._pilot_policy if self._pilot_policy.reasoning_mode == "direct" else None,
+                stream=_stream,
+                single_use=self._client_managed, closing=_closing, sanitize=self._sanitize,
+                discardable_turns=_discardable_turns,
             )
         with self._lock:
             if self.state is not ChatSessionState.READY:
                 raise ChatSessionClosedError("Observed GGUF session is not ready")
+            if self._client_managed and self._used_operations:
+                raise ChatSessionClosedError("The private session has already been leased")
             if operation_id is not None:
                 if operation_id in self._used_operations:
                     raise ChatSessionConfigError("The operation has already been used")
@@ -273,9 +348,13 @@ class ObservedLlamaServerChatSession(ChatSession):
             self._pilot_operation = pilot
             if pilot is not None:
                 snapshot = tuple(self._turns)
+                if _stream is not None:
+                    _stream.turn_count_before = len(snapshot)
             self.state = ChatSessionState.GENERATING
         if pilot is not None:
-            return self._send_prolonged(pilot, snapshot, prompt, limit)
+            return self._send_prolonged(
+                pilot, snapshot, prompt, limit, stream=_stream, messages=_messages, measure=_measure,
+            )
         authorizing = True
         try:
             receipt = self._authorize()
@@ -336,6 +415,8 @@ class ObservedLlamaServerChatSession(ChatSession):
 
     def _send_prolonged(
         self, pilot: ProlongedTurn, snapshot: tuple[ChatTurn, ...], prompt: str, limit: int,
+        *, stream: StreamOutput | None = None, messages: ChatMessages | None = None,
+        measure: Callable[[str, float], None] | None = None,
     ) -> ChatTurn:
         result: ChatTurn | None = None
         completed_payload: dict[str, object] | None = None
@@ -350,7 +431,14 @@ class ObservedLlamaServerChatSession(ChatSession):
                 pilot.check(client=True)
                 check_snapshot()
                 if turn is not None:
+                    if stream is not None:
+                        assert turn.metrics is not None
                     self._turns.append(turn)
+                    if stream is not None:
+                        stream.committed = (len(self._turns), turn.metrics.generated_tokens)
+                        stream.mark("commit_ms", time.monotonic())
+                    if measure is not None:
+                        measure("commit_ms", time.monotonic())
                 self._active_operation = None
                 self._pilot_operation = None
                 self.state = ChatSessionState.READY
@@ -359,8 +447,12 @@ class ObservedLlamaServerChatSession(ChatSession):
             nonlocal result, completed_payload
             try:
                 initial = self._authorize(operation=pilot)
-                messages = observed_chat_messages(snapshot) + ({"role": "user", "content": prompt},)
-                payload, final = initial.complete_prolonged_chat(messages, limit, pilot)
+                if self._sanitize is not None and measure is not None:
+                    measure("authorized_ms", time.monotonic())
+                revision = messages if messages is not None else (
+                    observed_chat_messages(snapshot) + ({"role": "user", "content": prompt},)
+                )
+                payload, final = initial.complete_prolonged_chat(revision, limit, pilot)
             except RuntimeContextLimitError as error:
                 pilot.reject_context(ChatContextLimitError(str(error)), lambda: ready(None))
                 return
@@ -368,35 +460,308 @@ class ObservedLlamaServerChatSession(ChatSession):
             if (
                 not isinstance(output, str) or not output.strip() or type(count) is not int
                 or not 1 <= count <= limit or _observed_chat_choice(payload).get("finish_reason") != "stop"
+                or (self._client_managed and pilot.input_tokens is None)
             ):
-                _record_observed_output(payload, output, count, limit, use_chat=True, accepted=False, require_stop=True)
+                _record_observed_output(
+                    payload, output, count, limit, use_chat=True, accepted=False, require_stop=True,
+                    stream_reasoning=stream is not None and payload.get("_stream_reasoning_present") is True,
+                )
+                if stream is not None or self._client_managed:
+                    raise StreamProtocolError()
                 raise ChatProcessError("Observed GGUF pilot returned an invalid or incomplete response")
             seconds, rate = observed_chat_generation_timing(payload, count, final.target.runtime_version)
             result = ChatTurn(prompt, output, metrics=RuntimeMetrics(
                 generated_tokens=count, generation_time_seconds=seconds,
                 generation_tokens_per_second=rate, source=RuntimeMetricSource.LLAMA_SERVER_JSON,
-            ))
+                input_tokens=pilot.input_tokens,
+            ), context_compaction=pilot.context_compaction)
             completed_payload = payload
             pilot.publish(final, lambda: ready(result))
 
         try:
             pilot.run(work)
-        except ChatContextLimitError:
-            self._finish_pilot_abort(pilot)
-            raise
         except BaseException as error:
-            self._finish_pilot_abort(pilot)
+            if self._client_managed:
+                self._retire_private_turn(pilot, measure)
+            else:
+                self._finish_pilot_abort(pilot)
             if isinstance(error, ProlongedTurnError):
                 if error.reason == "cancelled":
                     raise ChatTurnInterrupted("The turn was interrupted") from None
+                if stream is not None or self._client_managed:
+                    raise
                 raise ChatProcessError("Observed GGUF pilot turn did not complete") from None
             raise
+        if self._client_managed:
+            self._retire_private_turn(pilot, measure)
+            if self._sanitize is not None and not self.sanitized:
+                raise ProlongedTurnError("cleanup", "cleanup_unconfirmed")
         assert result is not None and completed_payload is not None and result.metrics is not None
         _record_observed_output(
             completed_payload, result.assistant, result.metrics.generated_tokens, limit,
             use_chat=True, accepted=True, require_stop=True,
+            stream_reasoning=stream is not None and completed_payload.get("_stream_reasoning_present") is True,
         )
         return result
+
+    def send_structured(
+        self, structured: StructuredChatPayload, *, operation_id: str, max_tokens: int | None = None,
+        started: float | None = None, disconnected: Callable[[], bool] | None = None,
+        _stream: StreamOutput | None = None,
+        _discardable_turns: tuple[int, ...] = (),
+        _closing: Callable[[], bool] | None = None,
+        _measure: Callable[[str, float], None] | None = None,
+    ) -> StructuredChatTurn:
+        if (
+            not self._client_managed or self._pilot_policy is None
+            or self._pilot_policy.reasoning_mode != "direct"
+            or not isinstance(structured, StructuredChatPayload)
+            or (_discardable_turns and self._sanitize is None)
+        ):
+            raise ChatSessionConfigError("Structured tool calling requires a Direct client-managed pilot session")
+        limit = self.max_tokens if max_tokens is None else max_tokens
+        if type(limit) is not int or not 1 <= limit <= self.max_generation_tokens:
+            raise ChatTokenLimitError(
+                f"max_tokens must be an integer between 1 and {self.max_generation_tokens} for this session"
+            )
+        if _stream is not None and _stream.operation_id != operation_id:
+            raise ChatSessionConfigError("Streaming requires this operation's observed GGUF pilot")
+        try:
+            parsed_id = UUID(operation_id) if isinstance(operation_id, str) else None
+            if parsed_id is None or parsed_id.version != 4 or str(parsed_id) != operation_id:
+                raise ValueError
+        except (AttributeError, TypeError, ValueError):
+            raise ChatSessionConfigError("Observed GGUF pilot requires a canonical UUID v4 operation_id") from None
+        assert self._quarantine is not None
+        pilot = ProlongedTurn(
+            time.monotonic() if started is None else started,
+            self._release_runtime, self._quarantine, disconnected or (lambda: False),
+            direct_policy=self._pilot_policy,
+            stream=_stream,
+            single_use=True,
+            closing=_closing,
+            sanitize=self._sanitize,
+            tools_required=True,
+            discardable_turns=_discardable_turns,
+        )
+        with self._lock:
+            if self.state is not ChatSessionState.READY:
+                raise ChatSessionClosedError("Observed GGUF session is not ready")
+            if self._used_operations:
+                raise ChatSessionClosedError("The private session has already been leased")
+            if len(self._used_operations) >= self.max_attempts:
+                raise ChatContextLimitError(
+                    "The session reached its operation limit", restriction=Restriction.OPERATION_LIMIT,
+                )
+            self._used_operations.add(operation_id)
+            restriction = None
+            if not 1 <= len(structured.messages) <= 2 * self.max_turns:
+                restriction = Restriction.TURN_LIMIT
+            else:
+                last_content = structured.messages[-1].get("content")
+                if not isinstance(last_content, str) or len(last_content.encode("utf-8")) > self.max_message_bytes:
+                    restriction = Restriction.MESSAGE_BYTES
+            if restriction is not None:
+                raise ChatContextLimitError(
+                    "The conversation or message exceeds the context limit", restriction=restriction,
+                )
+            self._active_operation = operation_id
+            self._pilot_operation = pilot
+            if _stream is not None:
+                _stream.turn_count_before = 0
+            self.state = ChatSessionState.GENERATING
+
+        result: StructuredChatTurn | None = None
+        tool_event_bytes: object = None
+
+        def check_snapshot() -> None:
+            if (self.state is not ChatSessionState.GENERATING or self._pilot_operation is not pilot
+                or self._turns):
+                raise ChatTurnInterrupted("The turn was interrupted")
+
+        def ready(turn: StructuredChatTurn | None) -> None:
+            with self._lock:
+                pilot.check(client=True)
+                check_snapshot()
+                if turn is not None:
+                    assert turn.metrics.generated_tokens is not None
+                    if _stream is not None:
+                        _stream.committed = (1, turn.metrics.generated_tokens)
+                        _stream.mark("commit_ms", time.monotonic())
+                    if _measure is not None:
+                        _measure("commit_ms", time.monotonic())
+                self._active_operation = None
+                self._pilot_operation = None
+                self.state = ChatSessionState.READY
+
+        def fail_response(reason: str) -> None:
+            generation_diagnostics.failure(
+                "response", reason,
+                max_tokens=limit,
+                tool_count=structured.tool_count,
+                tool_definitions_bytes=structured.definitions_bytes,
+                tool_choice_mode=structured.tool_choice,
+                validation_outcome="rejected",
+            )
+
+        def work() -> None:
+            nonlocal result, tool_event_bytes
+            try:
+                initial = self._authorize(operation=pilot)
+                if self._sanitize is not None and _measure is not None:
+                    _measure("authorized_ms", time.monotonic())
+                payload, final = initial.complete_prolonged_chat(structured, limit, pilot)
+                tool_event_bytes = payload.get("_tool_event_bytes")
+            except RuntimeContextLimitError as error:
+                pilot.reject_context(ChatContextLimitError(str(error)), lambda: ready(None))
+                return
+            choice = _observed_chat_choice(payload)
+            message = choice.get("message")
+            usage = payload.get("usage")
+            count = usage.get("completion_tokens") if isinstance(usage, dict) else None
+            finish = choice.get("finish_reason")
+            if not isinstance(message, dict):
+                fail_response("response_shape_invalid")
+                raise StreamProtocolError()
+            if count is None:
+                fail_response("token_count_missing")
+                raise StreamProtocolError()
+            if type(count) is not int or count < 1:
+                fail_response("token_count_invalid")
+                raise StreamProtocolError()
+            if count > limit:
+                fail_response("token_count_over_budget")
+                raise StreamProtocolError()
+            if pilot.input_tokens is None:
+                fail_response("response_shape_invalid")
+                raise StreamProtocolError()
+            seconds, rate = observed_chat_generation_timing(payload, count, final.target.runtime_version)
+            metrics = RuntimeMetrics(
+                generated_tokens=count, generation_time_seconds=seconds,
+                generation_tokens_per_second=rate, source=RuntimeMetricSource.LLAMA_SERVER_JSON,
+                input_tokens=pilot.input_tokens,
+            )
+            if finish == "tool_calls":
+                raw_calls = message.get("tool_calls")
+                if (
+                    not structured.allows_tool_calls
+                    or message.get("content") not in (None, "")
+                    or not isinstance(raw_calls, list) or len(raw_calls) != 1
+                ):
+                    fail_response("tool_call_invalid")
+                    raise StreamProtocolError()
+                raw_call = raw_calls[0]
+                if (
+                    not isinstance(raw_call, dict)
+                    or (raw_call.keys() - {"id", "type", "function", "index"})
+                    or ("index" in raw_call and (type(raw_call["index"]) is not int or raw_call["index"] != 0))
+                    or raw_call.get("type") != "function"
+                ):
+                    fail_response("tool_call_invalid")
+                    raise StreamProtocolError()
+                call_id = raw_call.get("id")
+                fn = raw_call.get("function")
+                if (
+                    not isinstance(call_id, str) or not _TOOL_ID_RE.fullmatch(call_id)
+                    or not isinstance(fn, dict) or set(fn) != {"name", "arguments"}
+                ):
+                    fail_response("tool_call_invalid")
+                    raise StreamProtocolError()
+                call_name = fn["name"]
+                call_args = fn["arguments"]
+                if not isinstance(call_name, str) or not isinstance(call_args, str):
+                    fail_response("tool_call_invalid")
+                    raise StreamProtocolError()
+                try:
+                    structured.validate_call(call_name, call_args)
+                    validated = ValidatedToolCall(id=call_id, name=call_name, arguments=call_args)
+                    result = StructuredChatTurn(
+                        assistant=None, tool_calls=(validated,), finish_reason="tool_calls", metrics=metrics,
+                        context_compaction=pilot.context_compaction,
+                    )
+                except (StreamProtocolError, ValueError):
+                    fail_response("tool_call_invalid")
+                    raise StreamProtocolError() from None
+            elif finish == "stop":
+                if message.get("tool_calls") not in (None, []):
+                    fail_response("tool_call_invalid")
+                    raise StreamProtocolError()
+                output = message.get("content")
+                if not isinstance(output, str) or not output.strip():
+                    fail_response("visible_text_missing")
+                    raise StreamProtocolError()
+                try:
+                    structured.validate_text(output)
+                    result = StructuredChatTurn(
+                        assistant=output, tool_calls=(), finish_reason="stop", metrics=metrics,
+                        context_compaction=pilot.context_compaction,
+                    )
+                except (StreamProtocolError, ValueError):
+                    fail_response("tool_call_invalid")
+                    raise StreamProtocolError() from None
+            else:
+                fail_response("finish_not_stop" if finish == "length" else "finish_unknown")
+                raise StreamProtocolError()
+            pilot.publish(final, lambda: ready(result))
+
+        try:
+            pilot.run(work)
+        except BaseException as error:
+            self._retire_private_turn(pilot, _measure)
+            if isinstance(error, ProlongedTurnError) and error.reason == "cancelled":
+                raise ChatTurnInterrupted("The turn was interrupted") from None
+            raise
+        self._retire_private_turn(pilot, _measure)
+        if self._sanitize is not None and not self.sanitized:
+            raise ProlongedTurnError("cleanup", "cleanup_unconfirmed")
+        assert result is not None and result.metrics.generated_tokens is not None
+        arg_bytes = len(result.tool_calls[0].arguments.encode("utf-8")) if result.tool_calls else 0
+        generation_diagnostics.event(
+            "response", "accepted",
+            max_tokens=limit,
+            token_count=result.metrics.generated_tokens,
+            input_tokens=result.metrics.input_tokens,
+            finish_reason=result.finish_reason,
+            visible_text_present=result.assistant is not None,
+            reasoning_present=False,
+            tool_count=structured.tool_count,
+            tool_definitions_bytes=structured.definitions_bytes,
+            tool_choice_mode=structured.tool_choice,
+            tool_call_present=bool(result.tool_calls),
+            tool_call_count=len(result.tool_calls),
+            tool_arguments_bytes=arg_bytes,
+            tool_event_bytes=tool_event_bytes,
+            validation_outcome="valid",
+            sanitized=self.sanitized,
+        )
+        return result
+
+    @property
+    def retired(self) -> bool:
+        with self._lock:
+            return self._retired
+
+    @property
+    def sanitized(self) -> bool:
+        with self._lock:
+            return self._sanitized
+
+    def _retire_private_turn(self, pilot: ProlongedTurn, measure: Callable[[str, float], None] | None) -> None:
+        if measure is not None:
+            measure("cleanup_started_ms", time.monotonic())
+        released = pilot.cleanup()
+        if measure is not None:
+            measure("cleanup_finished_ms", time.monotonic())
+        with self._lock:
+            self._pilot_operation = None
+            self._active_operation = None
+            self._sanitized = released and pilot.sanitized
+            self._retired = released and not self._sanitized
+            self._pilot_cleanup_unconfirmed = not released
+            self.state = ChatSessionState.CLOSED if released else ChatSessionState.FAILED
+            self._turns.clear()
+        if not released:
+            raise ProlongedTurnError("cleanup", "cleanup_unconfirmed")
 
     def _finish_pilot_abort(self, pilot: ProlongedTurn) -> bool:
         released = pilot.cleanup()

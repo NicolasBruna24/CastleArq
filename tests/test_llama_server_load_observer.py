@@ -155,7 +155,8 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         info = self.mapped_path.stat()
         device = f"{os.major(info.st_dev):x}:{os.minor(info.st_dev):x}"
         (child / "maps").write_text(f"01-ff r--s 0 {device} {info.st_ino} {self.mapped_path}\n")
-        log = f"srv load_model: loading model '{self.artifact}'\n{self.cpu_log}\n{self.ready_log}\n"
+        model_reference = args[args.index("--model") + 1]
+        log = f"srv load_model: loading model '{model_reference}'\n{self.cpu_log}\n{self.ready_log}\n"
         os.write(stdout.fileno(), log.encode())
         self.process = mock.Mock(pid=pid, returncode=1 if self.exited_early else None)
         self.process.poll.side_effect = lambda: self.process.returncode

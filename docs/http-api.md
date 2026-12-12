@@ -1,6 +1,6 @@
 # Core HTTP API
 
-Run `castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE"`. The current service is local loopback HTTP without authentication or TLS. Use it only from trusted local clients and stop it with Ctrl+C. The protocol is CastleArq's own HTTP contract. OpenAI-style clients and third-party integrations are outside the validated scope.
+Run `castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE"` for the native API. It uses loopback HTTP without authentication or TLS. Use it from trusted local clients and stop it with Ctrl+C. The [experimental OpenAI adapter](#experimental-openai-adapter) is a separate listener configuration with a local Bearer token.
 
 | Method and path | Contract |
 | --- | --- |
@@ -12,6 +12,7 @@ Run `castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE"`. The c
 | `POST /v1/chat/sessions` | Opens an admitted session and returns 201 with `session_id`, capabilities and applicable context limits |
 | `GET /v1/chat/sessions/{id}` | Reads session status and confirmed turn count where available |
 | `POST /v1/chat/sessions/{id}/turns` | Sends `prompt` and optional `max_tokens`. A fresh canonical UUID v4 in `operation_id` identifies a cancellable turn and is required in the experimental GGUF pilot. Success returns the response and confirmed turn count, with metrics when available |
+| `POST /v1/chat/sessions/{id}/turns/stream` | Experimental native SSE for eligible observed GGUF pilot sessions. Send the same turn fields with `Accept: text/event-stream`. Text is provisional until the `commit` event. EOF without `commit` leaves the turn unconfirmed |
 | `POST /v1/chat/sessions/{id}/cancel` | Send only the active `operation_id` where cancellation is supported. 202 is pending. 200 with `status: "cancelled"` is terminal |
 | `DELETE /v1/chat/sessions/{id}` | Closes the session and releases its resources. Success returns 204, then lookup returns 404 |
 
@@ -158,3 +159,15 @@ and no visible text. Core rejects that response.
 | 503 `EXECUTION_FAILED` / runtime/load-specific code | Failure in load, execution or response validation. Preserve the stage, code and Core logs before drawing a conclusion |
 
 The API may report nullable runtime metrics. The absence of a value does not imply zero. Core does not persist conversation storage across processes.
+
+## Experimental OpenAI adapter
+
+Use the pinned GGUF and runtime in [Experimental eligibility](#experimental-eligibility). Set `CASTLEARQ_OPENAI_API_KEY` to a private local token of 32–256 characters and add `--openai-compatible` to the configured serve command. This selects the adapter in place of the native API. The tested resident configuration uses `--observed-chat-reasoning-mode direct --openai-resident`. The HTTPS and remote deployment scenarios are outside this loopback contract.
+
+- Send `Authorization: Bearer <token>` to `GET /v1/models` and `POST /v1/chat/completions`. The catalog lists the model while it is available. Send the full client-managed history in `messages`. The adapter accepts JSON or SSE with `stream: true`. Confirm SSE success from its finish chunk and `[DONE]`.
+- Tool calling is an additional Direct opt-in with `--openai-tools`. The bounded contract validates structured calls and matching client-supplied results and allows at most one call per turn. Core leaves tool dispatch to the client. Parallel calls and arbitrary OpenAI parameters are outside this contract.
+- For the protected resident path, pass `--openai-verity-registration RECORD RECORD_SHA256` and use the managed store tied to the already protected inode and its manifest. The operator reviews and pins the registration digest. An expired, revoked or mismatched record prevents authorization. The ordinary full SHA-256 path remains the default.
+- In resident mode, `--openai-resident-context-size` defaults to 16384. It accepts explicit multiples of 256 between 16384 and 65536 within the model's limit, or `auto` to select a recommendation from native memory estimates. The automatic profile requires the verified memory planner from the pinned runtime. Core offers the model only if the observed context matches the requested one. Only 16384 has been accredited in real use. End-to-end automatic selection still requires real validation.
+- A resident client can send `"castlearq_compaction": {"discardable_turns": [0]}`. Indexes are zero-based historical user rounds, including each round's replies and complete tool exchanges. Leave required instructions and facts in the system message or unmarked rounds. The active round is ineligible. Only if the original exceeds the budget does Core omit the authorized rounds and count the revised input. The settled JSON or SSE finish chunk reports the original and compacted counts and the omitted indexes. `usage` describes the retained input. The original remains with the client. Omission loses information and generates no semantic summary.
+
+Both paths use the confirmed effective context. For 16384 tokens with a budget of 2048 output tokens and one reserved token, the maximum rendered input is 14335 tokens. The input includes the template, history and applicable tool definitions and results. Resident replies are subject to authorization, confirmation, slot sanitation and authenticated reoffer.
