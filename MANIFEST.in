@@ -3,7 +3,7 @@ prune dist
 prune scripts
 prune docs
 include docs/http-api.md docs/runtime-compatibility.md
-include CONTRIBUTING.md CHANGELOG.md
+include CONTRIBUTING.md CHANGELOG.md RELEASE-NOTES.md
 include tests/__init__.py tests/evaluation_fixtures.py
 global-exclude *.bak
 global-exclude *.py[cod]

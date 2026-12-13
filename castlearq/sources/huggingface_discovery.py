@@ -35,7 +35,9 @@ from pathlib import PurePosixPath
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .huggingface_transport import open_huggingface
 
 from ..discovery import (
     DiscoveredArtifact,
@@ -169,6 +171,19 @@ def _declared_architecture(payload: dict[str, object]) -> str | None:
     return None
 
 
+def _declared_license(metadata: dict[str, object]) -> str | None:
+    card = metadata.get("cardData")
+    license_id = _opt_str(card.get("license")) if isinstance(card, dict) else None
+    if license_id:
+        return license_id
+    licenses = {
+        tag.removeprefix("license:")
+        for tag in _sanitize_tags(metadata.get("tags"))
+        if tag.startswith("license:") and tag != "license:"
+    }
+    return next(iter(licenses)) if len(licenses) == 1 else None
+
+
 def _entry_has_gguf(entry: dict[str, object], tags: tuple[str, ...]) -> bool:
     siblings = entry.get("siblings")
     if isinstance(siblings, list):
@@ -254,15 +269,7 @@ def _decode_cursor(cursor: str, api_base: str) -> str:
 
 
 def _is_safe_cursor_path(path: str) -> bool:
-    return (
-        path.startswith("/api/")
-        and ".." not in path
-        and "//" not in path
-        and "\\" not in path
-        and "?" not in path
-        and "#" not in path
-        and not _has_control_chars(path)
-    )
+    return path == "/api/models"
 
 
 def _has_control_chars(value: str) -> bool:
@@ -281,9 +288,18 @@ def _next_cursor(headers: dict[str, str], api_base: str) -> str | None:
 
 def _http_get(url: str, timeout: float) -> tuple[bytes, dict[str, str]]:
     request = Request(url, headers={"Accept": "application/json", "User-Agent": "CastleArq"})
-    with urlopen(request, timeout=timeout) as response:
+    with open_huggingface(request, timeout, download=False) as response:
         headers = {name.lower(): value for name, value in response.headers.items()}
-        return response.read(), headers
+        max_bytes = 8 * 1024 * 1024
+        body = response.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise DiscoveryError("Hugging Face metadata exceeds the response limit")
+        return body, headers
+
+
+@dataclass(frozen=True)
+class InspectedHuggingFaceCandidate(ModelCandidate):
+    declared_license: str | None = None
 
 
 @dataclass(frozen=True)
@@ -318,29 +334,49 @@ class HuggingFaceDiscoveryProvider(ModelDiscovery):
         return tuple(candidates), _next_cursor(headers, self.api_base)
 
     def inspect(self, repository):
+        return self._inspect(repository, revision=None)
+
+    def inspect_revision(self, repository: str, revision: str) -> tuple[ModelVariant, ...]:
+        """Read declarations at the selected commit without resolving main."""
+        if _declared_revision(revision) is None:
+            raise DiscoveryError("An immutable Hugging Face commit SHA is required")
+        return self._inspect(repository, revision=revision.lower())
+
+    def _inspect(self, repository: str, revision: str | None) -> tuple[ModelVariant, ...]:
         if not isinstance(repository, str):
             raise TypeError("repository must be a string")
         _validate_repository(repository)
         _api_origin(self.api_base)
-        metadata, _ = self._request(_metadata_url(self.api_base, repository))
+        url = _metadata_url(self.api_base, repository)
+        if revision is not None:
+            url = f"{url}/revision/{revision}"
+        metadata, _ = self._request(url)
         if not isinstance(metadata, dict):
             raise DiscoveryError("Hugging Face model metadata must be an object")
-        revision = _declared_revision(metadata.get("sha"))
+        declared_revision = _declared_revision(metadata.get("sha"))
+        if revision is not None and (declared_revision or "").lower() != revision:
+            raise DiscoveryError("Hugging Face metadata did not confirm the selected revision")
+        revision = revision or declared_revision
         tree, _ = self._request(_tree_metadata_url(self.api_base, repository, revision))
         if not isinstance(tree, list):
             raise DiscoveryError("Hugging Face tree metadata must be a list")
         artifacts = self._gguf_artifacts(repository, tree, revision)
         if not artifacts:
             return ()
-        candidate = ModelCandidate(
+        candidate = InspectedHuggingFaceCandidate(
             provider_id=PROVIDER_ID,
             repository=repository,
             display_name=_opt_str(metadata.get("displayName")),
             author=_opt_str(metadata.get("author")),
             description=_opt_str(metadata.get("description")),
             tags=_sanitize_tags(metadata.get("tags")),
-            declared_architecture=_declared_architecture(metadata),
+            declared_architecture=_declared_architecture(metadata) or (
+                _opt_str(gguf.get("architecture"))
+                if isinstance(gguf := metadata.get("gguf"), dict)
+                else None
+            ),
             has_gguf=True,
+            declared_license=_declared_license(metadata),
         )
         return _group_variants(candidate, artifacts)
 

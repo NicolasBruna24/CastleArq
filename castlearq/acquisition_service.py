@@ -75,11 +75,18 @@ from enum import Enum
 import re
 
 from .acquisition_mapping import AcquisitionMappingError, map_discovered_artifacts
-from .discovery import DiscoveredArtifact, DiscoveryError, ModelDiscovery, ModelVariant
-from .discovery_selection import DiscoveredSelectionError, select_discovered_artifact
+from .discovery import DiscoveredArtifact, DiscoveryError, ModelCandidate, ModelDiscovery, ModelVariant
+from .discovery_selection import (
+    DiscoveredSelectionError,
+    select_discovered_artifact,
+    select_gguf_files,
+)
+from .downloads.control import AcquisitionControl
 from .downloads.downloader import Downloader
+from .gguf_reader import GGUFReadError, read_split_metadata
 from .downloads.planner import DownloadPlan, DownloadPlanner, DownloadPlanStatus
 from .model_store import ModelStore, UnsafePathError
+from .models import ArtifactSpec, ArtifactState, GGUFPart, looks_like_gguf_split
 
 __all__ = [
     "AcquisitionCandidate",
@@ -207,6 +214,12 @@ class AcquisitionOutcome:
     error: AcquisitionError | None = None
     candidate_filenames: tuple[str, ...] = ()
     candidates: tuple[AcquisitionCandidate, ...] = ()
+    artifact_id: str | None = None
+    content_id: str | None = None
+
+    selection: DiscoveredArtifact | None = None
+    selected_files: tuple[DiscoveredArtifact, ...] = ()
+    package_content_id: str | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -324,8 +337,91 @@ class ModelAcquisitionService:
             revision=revision,
         )
 
+        if looks_like_gguf_split(selected.filename):
+            raise AcquisitionError(
+                AcquisitionErrorCategory.SELECTION_FAILED,
+                "Select the first GGUF fragment with an explicit immutable revision",
+            )
         spec = self._map(model_id, selected, caller_revision=revision)
         return self._plan_and_acquire(model_id, spec)
+
+    def acquire_pinned(
+        self, model_id: str, *, repository: str, filename: str, revision: str,
+        control: AcquisitionControl | None = None,
+    ) -> AcquisitionOutcome:
+        """Acquire the exact public Hugging Face file or split chosen in inspect."""
+        if self.locator_resolver(model_id) != ("huggingface", repository):
+            raise AcquisitionError(
+                AcquisitionErrorCategory.MODEL_NOT_RESOLVABLE,
+                "The selected repository does not match the acquisition binding",
+            )
+        if control:
+            control.checkpoint()
+        specs, selected, _ = self._resolve_pinned(model_id, repository, filename, revision)
+        if control is not None or len(specs) > 1:
+            outcome = self._acquire_managed(specs, control or AcquisitionControl())
+        else:
+            outcome = self._plan_and_acquire(model_id, specs[0], capture_content_id=True)
+        return replace(outcome, selection=selected[0], selected_files=selected)
+
+    def plan_pinned(
+        self, *, repository: str, filename: str, revision: str,
+    ) -> tuple[DownloadPlan, tuple[DiscoveredArtifact, ...], ModelCandidate]:
+        """Resolve and plan an explicit selection without modifying registries."""
+        model_id = self.identity_resolver(repository)
+        if not model_id:
+            raise AcquisitionError(
+                AcquisitionErrorCategory.IDENTITY_UNRESOLVED,
+                "No logical identity is available for this repository",
+            )
+        locator = self.locator_resolver(model_id)
+        if locator is not None and locator != ("huggingface", repository):
+            raise AcquisitionError(
+                AcquisitionErrorCategory.MODEL_NOT_RESOLVABLE,
+                "The selected repository does not match the acquisition binding",
+            )
+        specs, selected, candidate = self._resolve_pinned(model_id, repository, filename, revision)
+        plan = self.planner.plan_managed(specs)
+        if plan.status is DownloadPlanStatus.ALREADY_DOWNLOADED:
+            existing = self._reuse_pinned(plan, specs=specs)
+            if not existing.succeeded:
+                plan = replace(plan, status=DownloadPlanStatus.BLOCKED, reasons=existing.reasons)
+        return plan, selected, candidate
+
+    def _resolve_pinned(
+        self, model_id: str, repository: str, filename: str, revision: str,
+    ) -> tuple[tuple[ArtifactSpec, ...], tuple[DiscoveredArtifact, ...], ModelCandidate]:
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+            raise AcquisitionError(
+                AcquisitionErrorCategory.PLANNING_FAILED,
+                "Artifact revision must be a 40-character hexadecimal commit hash",
+            )
+        revision = revision.lower()
+        inspect_revision = getattr(self.discovery_provider, "inspect_revision", None)
+        if inspect_revision is None:
+            raise AcquisitionError(
+                AcquisitionErrorCategory.DISCOVERY_FAILED,
+                "The discovery provider cannot inspect immutable revisions",
+            )
+        try:
+            variants = inspect_revision(repository, revision)
+        except DiscoveryError as error:
+            raise AcquisitionError(
+                AcquisitionErrorCategory.DISCOVERY_FAILED, str(error), cause=error
+            ) from error
+        try:
+            selected = select_gguf_files(variants, filename=filename, revision=revision)
+        except DiscoveredSelectionError as error:
+            raise AcquisitionError(
+                AcquisitionErrorCategory.SELECTION_FAILED, str(error), cause=error
+            ) from error
+        if any(item.repository != repository or item.source != "huggingface" for item in selected):
+            raise AcquisitionError(
+                AcquisitionErrorCategory.MAPPING_FAILED,
+                "Discovered provenance does not match the selected repository",
+            )
+        candidate = next(variant.candidate for variant in variants if selected[0] in variant.artifacts)
+        return tuple(self._map(model_id, item) for item in selected), selected, candidate
 
     # -- internal steps -----------------------------------------------------
 
@@ -463,9 +559,9 @@ class ModelAcquisitionService:
 
         return spec
 
-    def _plan_and_acquire(self, model_id: str, spec) -> AcquisitionOutcome:
+    def _plan(self, spec: ArtifactSpec) -> DownloadPlan:
         try:
-            plan: DownloadPlan = self.planner.plan(spec)
+            return self.planner.plan(spec)
         except UnsafePathError as error:
             raise AcquisitionError(
                 AcquisitionErrorCategory.PLANNING_FAILED,
@@ -473,7 +569,13 @@ class ModelAcquisitionService:
                 cause=error,
             ) from error
 
+    def _plan_and_acquire(
+        self, model_id: str, spec: ArtifactSpec, *, capture_content_id: bool = False
+    ) -> AcquisitionOutcome:
+        plan = self._plan(spec)
         if plan.status == DownloadPlanStatus.ALREADY_DOWNLOADED:
+            if capture_content_id:
+                return self._reuse_pinned(plan)
             return AcquisitionOutcome(
                 status=AcquisitionStatus.ALREADY_DOWNLOADED,
                 model_id=model_id,
@@ -487,6 +589,14 @@ class ModelAcquisitionService:
                 filename=spec.filename,
                 reasons=tuple(plan.reasons),
             )
+        if capture_content_id and plan.status is DownloadPlanStatus.UNKNOWN:
+            return AcquisitionOutcome(
+                status=AcquisitionStatus.BLOCKED,
+                model_id=model_id,
+                filename=spec.filename,
+                reasons=tuple(plan.reasons),
+                failure_status="insufficient_evidence",
+            )
         if plan.status != DownloadPlanStatus.READY:
             # A plan status outside the declared enum is a boundary defect; the
             # boundary must report it, never crash on it.
@@ -497,6 +607,8 @@ class ModelAcquisitionService:
             )
 
         try:
+            if capture_content_id:
+                plan = replace(plan, capture_content_id=True)
             result = self.downloader.download(plan)
         except UnsafePathError as error:
             raise AcquisitionError(
@@ -522,6 +634,16 @@ class ModelAcquisitionService:
 
         # B9.40: a successful transfer is not the end of the flow; manifest
         # registration is what makes the artifact resolvable by the store.
+        if capture_content_id:
+            if result.content_id is None:
+                raise AcquisitionError(
+                    AcquisitionErrorCategory.PERSISTENCE_FAILED,
+                    "Transfer did not supply a computed content ID",
+                )
+            spec = replace(
+                plan.artifact, backend="gguf", content_id=result.content_id,
+                provenance_addressed=True,
+            )
         try:
             manifest_path = self.store.save_manifest(spec)
         except (UnsafePathError, OSError, ValueError) as error:
@@ -544,4 +666,161 @@ class ModelAcquisitionService:
             # fact, reported by the boundary and presented by the CLI. It is
             # never inferred by presentation.
             verified=bool(spec.sha256),
+            artifact_id=spec.artifact_id if capture_content_id else None,
+            content_id=spec.content_id,
+        )
+
+    def _acquire_managed(
+        self, specs: tuple[ArtifactSpec, ...], control: AcquisitionControl,
+    ) -> AcquisitionOutcome:
+        total = sum(item.size_bytes for item in specs) if all(
+            item.size_bytes is not None for item in specs
+        ) else None
+        control.declare(total, len(specs))
+        plan = self.planner.plan_managed(specs, control=control)
+        first = specs[0]
+        if plan.status is DownloadPlanStatus.ALREADY_DOWNLOADED:
+            result = self._reuse_pinned(plan, specs=specs, control=control)
+            if result.succeeded:
+                control.transfer(first.filename, reused=total or 0)
+            return result
+        if plan.status is not DownloadPlanStatus.READY:
+            return AcquisitionOutcome(
+                AcquisitionStatus.BLOCKED, first.model_id, first.filename, reasons=plan.reasons,
+                failure_status="insufficient_evidence" if plan.status is DownloadPlanStatus.UNKNOWN else None,
+            )
+        key = plan.staging_key
+        assert key is not None
+        try:
+            with self.store.lock_staging(key) as directory:
+                return self._transfer_managed(specs, key, directory, control)
+        except BlockingIOError:
+            return AcquisitionOutcome(
+                AcquisitionStatus.BLOCKED, first.model_id, first.filename,
+                failure_status="acquisition_busy",
+            )
+        except (OSError, UnsafePathError, ValueError) as error:
+            raise AcquisitionError(
+                AcquisitionErrorCategory.PERSISTENCE_FAILED,
+                "Managed acquisition could not be registered", cause=error,
+            ) from error
+
+    def _transfer_managed(
+        self, specs: tuple[ArtifactSpec, ...], key: str, directory: tuple[int, int],
+        control: AcquisitionControl,
+    ) -> AcquisitionOutcome:
+        split = len(specs) > 1
+        parts = []
+        first = specs[0]
+        expected_tensors = None
+        for index, spec in enumerate(specs):
+            control.checkpoint()
+            file_plan = self.planner.file_plan(spec, key, control)
+            if index == 0:
+                first = file_plan.artifact
+            result = self.downloader.download(file_plan)
+            if not result.success:
+                return AcquisitionOutcome(
+                    AcquisitionStatus.FAILED, first.model_id, first.filename,
+                    failure_status=result.status.value, message=result.error,
+                )
+            if result.content_id is None or result.destination is None:
+                raise AcquisitionError(
+                    AcquisitionErrorCategory.PERSISTENCE_FAILED, "File verification is missing"
+                )
+            if split:
+                try:
+                    number, count, tensors = read_split_metadata(
+                        result.destination, checkpoint=control.checkpoint,
+                    )
+                    if index == 0:
+                        expected_tensors = tensors
+                    if number != index or count != len(specs) or tensors != expected_tensors:
+                        raise GGUFReadError("GGUF split metadata disagrees with the selected set")
+                except GGUFReadError as error:
+                    return AcquisitionOutcome(
+                        AcquisitionStatus.FAILED, first.model_id, first.filename,
+                        failure_status="invalid_gguf_split", message=str(error),
+                    )
+                parts.append(GGUFPart(spec.filename, spec.size_bytes, spec.sha256, result.content_id))
+            else:
+                first = replace(first, content_id=result.content_id)
+            control.verified_file()
+
+        if split:
+            first = replace(
+                first, backend="gguf",
+                content_id=parts[0].content_id, provenance_addressed=True,
+                files=tuple(part.filename for part in parts[1:]),
+                file_checksums={
+                    part.filename: part.declared_sha256 for part in parts[1:]
+                    if part.declared_sha256 is not None
+                },
+                gguf_parts=tuple(parts),
+            )
+        else:
+            first = replace(first, backend="gguf", provenance_addressed=True)
+        control.begin_registration()
+        manifest = self.store.publish_staged(key, directory, first)
+        progress = control.snapshot()
+        return AcquisitionOutcome(
+            AcquisitionStatus.READY, first.model_id, first.filename,
+            size_bytes=progress["total_bytes"], destination=str(manifest.parent / first.filename),
+            verified=all(spec.sha256 is not None for spec in specs),
+            bytes_downloaded=progress["transferred_bytes"], manifest_path=str(manifest),
+            artifact_id=first.artifact_id, content_id=first.content_id,
+            package_content_id=first.package_content_id,
+        )
+
+    def _reuse_pinned(
+        self, plan: DownloadPlan, *, specs: tuple[ArtifactSpec, ...] = (),
+        control: AcquisitionControl | None = None,
+    ) -> AcquisitionOutcome:
+        spec = plan.artifact
+        if plan.destination is None:
+            raise AcquisitionError(
+                AcquisitionErrorCategory.PLANNING_FAILED,
+                "The existing artifact has no managed destination",
+            )
+        manifest_path = plan.destination.parent / "manifest.json"
+        stored = self.store.inspect_manifest(
+            manifest_path, verify=True, **({"checkpoint": control.checkpoint} if control else {})
+        )
+        artifact = stored.artifact
+        expected = tuple((item.filename, item.size_bytes, item.sha256) for item in specs) if len(specs) > 1 else ()
+        actual = tuple(
+            (part.filename, part.size_bytes, part.declared_sha256) for part in artifact.gguf_parts
+        ) if artifact is not None else ()
+        if (
+            stored.state != ArtifactState.VERIFIED
+            or artifact is None
+            or artifact.content_id is None
+            or artifact.artifact_id != spec.artifact_id
+            or actual != expected
+            or any(
+                getattr(artifact, key) != getattr(spec, key)
+                for key in (
+                    "model_id", "source", "repository", "revision", "filename",
+                    "quantization", "format", "size_bytes", "sha256",
+                )
+            )
+        ):
+            return AcquisitionOutcome(
+                status=AcquisitionStatus.BLOCKED,
+                model_id=spec.model_id,
+                filename=spec.filename,
+                reasons=("The existing manifest does not verify the exact selected artifact",),
+            )
+        return AcquisitionOutcome(
+            status=AcquisitionStatus.ALREADY_DOWNLOADED,
+            model_id=spec.model_id,
+            filename=spec.filename,
+            size_bytes=plan.required_bytes,
+            destination=str(plan.destination),
+            verified=all(item.sha256 is not None for item in (specs or (spec,))),
+            bytes_downloaded=0,
+            manifest_path=str(manifest_path),
+            artifact_id=artifact.artifact_id,
+            content_id=artifact.content_id,
+            package_content_id=artifact.package_content_id,
         )

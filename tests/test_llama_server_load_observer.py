@@ -832,7 +832,7 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         chat_generation_timeout_seconds=observation.OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS,
         observed_chat_max_message_bytes=api.DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
         pilot_policy=None,
-        context_metadata_key=b"llama.context_length",
+        context_metadata_key=b"llama.context_length", label="demo", observed_vulkan_chat=False,
     ):
         if template:
             key, value = b"tokenizer.chat_template", b"template"
@@ -850,8 +850,8 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
             self.artifact.write_bytes(updated)
             self.content_id = hashlib.sha256(updated).hexdigest()
         store = ModelStore(self.artifact.parent / "persistent-store")
-        LocalArtifactImporter(store).import_artifact(self.artifact, label="demo")
-        resolved = ModelArtifactResolver(store, models=()).resolve("demo")
+        LocalArtifactImporter(store).import_artifact(self.artifact, label=label)
+        resolved = ModelArtifactResolver(store, models=()).resolve(label)
         self.artifact = self.mapped_path = resolved.path
         registry = api._ChatSessionRegistry()
         if (slot_context is not None or verified_runtime) and not vulkan:
@@ -875,12 +875,13 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
             server_load_observer=server, observed_content_id=self.content_id if pinned else None,
             observed_chat_max_message_bytes=observed_chat_max_message_bytes,
             pilot_policy=pilot_policy,
+            observed_vulkan_chat=observed_vulkan_chat,
         ))
         for method in ("_send_json", "log_message", "log_error", "send_response", "end_headers"):
             setattr(handler, method, mock.Mock())
         handler.headers = {"Content-Type": "application/json"}
         handler._read_json_body = mock.Mock(return_value={
-            "mode": "observed_gguf", "model_id": "demo", "device": "Vulkan0" if vulkan else "CPU",
+            "mode": "observed_gguf", "model_id": label, "device": "Vulkan0" if vulkan else "CPU",
             "content_id": self.content_id, "artifact_id": resolved.artifact.artifact_id,
         })
         hardware = HardwareSnapshot("Linux", "x86_64", CPUInfo(), MemoryInfo(16 * 1024**3))
@@ -889,6 +890,164 @@ class LlamaServerLoadObserverTests(unittest.TestCase):
         self.enterContext(mock.patch("castlearq.execute_model._detect_backends", return_value=[]))
         self.addCleanup(registry.close_all)
         return handler, registry, server
+
+    def general_chat_fixture(self, label="first-model", *, architecture="llama"):
+        handler, registry, server = self.persistent_fixture(
+            pinned=False, vulkan=True, slot_context=4096, model_context=8192, label=label,
+            observed_vulkan_chat=True,
+            context_metadata_key=f"{architecture}.context_length".encode(),
+        )
+        handler.path = "/v1/artifacts"
+        handler._dispatch_get()
+        status, payload = handler._send_json.call_args.args
+        self.assertEqual(status, 200)
+        offer = payload["artifacts"][0]["gguf_chat"]
+        self.assertEqual(offer["status"], "evaluation_pending")
+        self.assertEqual(offer["runtime"]["family"], "llama.cpp")
+        self.assertEqual(offer["backend"], "Vulkan")
+        self.assertEqual(offer["device"]["identifier"], "Vulkan0")
+        self.popen.assert_not_called()
+        handler._read_json_body.return_value.update(
+            device_fingerprint=offer["device"]["device_fingerprint"], context_size=4096,
+        )
+        return handler, registry, server
+
+    def assert_general_chat_admits(self, label, *, architecture="llama"):
+        handler, registry, _ = self.general_chat_fixture(label, architecture=architecture)
+        handler._handle_chat_create()
+        status, result = handler._send_json.call_args.args
+        self.assertEqual(status, 201, result)
+        self.assertEqual(result["model_id"], label)
+        self.assertEqual(result["admission"]["verdict"], "compatible")
+        self.assertEqual(result["context_size"], 4096)
+        self.assertEqual(result["device"], "Vulkan0")
+        self.assertEqual(result["execution_evidence"]["offload"]["layers_offloaded"], 29)
+        self.popen.assert_called_once()
+        handler._handle_chat_delete(result["session_id"])
+        handler.send_response.assert_called_once_with(204)
+        self.assertEqual(len(registry), 0)
+        self.assert_stopped()
+
+    def test_general_chat_admits_first_registered_model(self):
+        self.assert_general_chat_admits("first-registered-gguf")
+
+    def test_general_chat_admits_unrelated_registered_model(self):
+        self.artifact.write_bytes(gguf_header("qwen2"))
+        self.assert_general_chat_admits("independent-gguf", architecture="qwen2")
+
+    def test_general_chat_rejects_wrong_selection_device_context_and_integrity_before_load(self):
+        handler, registry, _ = self.general_chat_fixture()
+        request = handler._read_json_body.return_value.copy()
+        for changes, status, code in (
+            ({"artifact_id": None}, 400, "CHAT_GGUF_SELECTION_REQUIRED"),
+            ({"content_id": "a" * 64}, 404, api.ERROR_CODE_MODEL_NOT_FOUND),
+            ({"device": "Vulkan1"}, 422, "CHAT_VULKAN_UNAVAILABLE"),
+            ({"device": "CPU", "device_fingerprint": None}, 422, "CHAT_VULKAN_UNAVAILABLE"),
+            ({"device_fingerprint": "a" * 64}, 422, "CHAT_VULKAN_IDENTITY_MISMATCH"),
+            ({"context_size": 8448}, 422, "CHAT_CONTEXT_NOT_SUPPORTED"),
+        ):
+            with self.subTest(changes=changes):
+                handler._read_json_body.return_value = request | changes
+                if handler._read_json_body.return_value.get("device_fingerprint") is None:
+                    handler._read_json_body.return_value.pop("device_fingerprint")
+                handler._handle_chat_create()
+                actual, error = handler._send_json.call_args.args
+                self.assertEqual((actual, error["error_code"]), (status, code))
+                self.assertEqual(error["status"], "rejected")
+                self.assertTrue(error["recommended_action"])
+        original = self.artifact.read_bytes()
+        self.artifact.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        handler._read_json_body.return_value = request
+        handler._handle_chat_create()
+        self.assertEqual(handler._send_json.call_args.args[0], 422)
+        self.assertEqual(handler._send_json.call_args.args[1]["error_code"], "CHAT_GGUF_ARTIFACT_INVALID")
+        self.assertEqual(len(registry), 0)
+        self.popen.assert_not_called()
+
+    def test_general_chat_insufficient_evidence_never_opens_session(self):
+        handler, registry, _ = self.general_chat_fixture()
+        # Reuse the normal admission path with an observation that proves no support.
+        with mock.patch("castlearq.evaluate_compatibility._observe_gguf_load", return_value=None):
+            handler._handle_chat_create()
+        status, error = handler._send_json.call_args.args
+        self.assertEqual(status, 403, error)
+        self.assertEqual(error["admission"]["verdict"], "insufficient_evidence")
+        self.assertEqual(error["phase"], "admission")
+        self.assertEqual(len(registry), 0)
+        self.popen.assert_not_called()
+
+    def test_general_chat_excludes_multi_file_registration(self):
+        handler, registry, _ = self.general_chat_fixture()
+        manifest_path = self.artifact.parent / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"] = ["auxiliary.gguf"]
+        (manifest_path.parent / "auxiliary.gguf").write_bytes(gguf_header("llama"))
+        manifest_path.write_text(json.dumps(manifest))
+        handler._dispatch_get()
+        self.assertNotIn("gguf_chat", handler._send_json.call_args.args[1]["artifacts"][0])
+        handler._handle_chat_create()
+        self.assertNotEqual(handler._send_json.call_args.args[0], 201)
+        self.assertEqual(len(registry), 0)
+        self.popen.assert_not_called()
+
+    def test_general_vulkan_reports_the_context_policy_without_loading(self):
+        handler, _, _ = self.general_chat_fixture()
+        body = handler._send_json.call_args.args[1]["artifacts"][0]
+        self.assertEqual(body["chat_context"]["flexible"]["Vulkan0"]["step_tokens"], 256)
+        self.assertEqual(body["chat_context"]["flexible"]["Vulkan0"]["max_tokens"], 8192)
+        self.assertEqual(body["gguf_chat"]["default_max_tokens"], 32)
+        self.popen.assert_not_called()
+
+    def test_general_vulkan_empty_turn_keeps_confirmed_history(self):
+        handler, registry, _ = self.general_chat_fixture()
+        ready = self.response(200, {"status": "ok"})
+        count = self.response(200, {"input_tokens": 30})
+        def answer(content, finish, tokens):
+            return self.response(200, {
+                "choices": [{"message": {"content": content, "reasoning_content": "privado"},
+                             "finish_reason": finish}],
+                "usage": {"completion_tokens": tokens},
+            })
+        self.http.return_value.getresponse.side_effect = (
+            ready, count, answer("Primero.", "stop", 3),
+            count, answer(None, "length", 32),
+            count, answer("<think>sin texto</think>", "stop", 9),
+            count, answer("Segundo.", "length", 32),
+        )
+        handler._handle_chat_create()
+        status, opened = handler._send_json.call_args.args
+        self.assertEqual(status, 201, opened)
+        sid = opened["session_id"]
+        for number, (status, code) in enumerate((
+            (200, None), (422, "CHAT_OUTPUT_LIMIT"), (422, "CHAT_NO_VISIBLE_RESPONSE"), (200, None),
+        )):
+            handler._read_json_body.return_value = {"prompt": f"mensaje {number}", "max_tokens": 32}
+            handler._handle_chat_turn(sid)
+            actual, body = handler._send_json.call_args.args
+            self.assertEqual(actual, status, body)
+            if code:
+                self.assertEqual(body["error_code"], code)
+                self.assertEqual(len(registry.get(sid).session.turns), 1)
+            self.assertEqual(registry.get(sid).session.state.value, "ready")
+        self.assertEqual(body["turn_count"], 2)
+        self.assertEqual(body["finish_reason"], "length")
+        posts = [json.loads(call.kwargs["body"]) for call in self.http.return_value.request.call_args_list
+                 if call.args == ("POST", "/v1/chat/completions")]
+        self.assertEqual(len(posts), 4)
+        self.assertEqual(posts[-1]["messages"], [
+            {"role": "user", "content": "mensaje 0"},
+            {"role": "assistant", "content": "Primero."},
+            {"role": "user", "content": "mensaje 3"},
+        ])
+        handler._handle_chat_delete(sid)
+        self.assert_stopped()
+
+    def test_general_chat_requires_authorized_vulkan_runtime(self):
+        with self.assertRaisesRegex(api.APIConfigurationError, "verified Vulkan observer"):
+            api.build_server(observed_vulkan_chat=True)
+        with self.assertRaisesRegex(api.APIConfigurationError, "verified Vulkan observer"):
+            api.build_server(observed_vulkan_chat=True, server_load_observer=self.observer())
+        self.popen.assert_not_called()
 
     def test_default_policy_retains_discrete_contract_and_advertises_flexible_range(self):
         handler, registry, _ = self.persistent_fixture(slot_context=1024, model_context=131072)

@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -118,6 +120,77 @@ def read_context_length(path: str | Path) -> int | None:
     if length <= 0:
         raise GGUFReadError("GGUF context length must be positive")
     return length
+
+
+def read_split_metadata(path: str | Path, *, checkpoint=lambda: None) -> tuple[int, int, int | None]:
+    """Read split fields without materializing unrelated GGUF metadata arrays."""
+    values = {}
+    keys = {"split.no", "split.count", "split.tensors.count"}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise GGUFReadError("GGUF fragment must be a regular file")
+            reader = _Reader(stream)
+            bound = min(info.st_size, 256 * 1024 * 1024)
+            if reader.read(4) != _MAGIC or reader.u32() not in (2, 3):
+                raise GGUFReadError("Invalid GGUF split header")
+            reader.u64()
+            metadata_count = reader.u64()
+            if metadata_count > 1 << 20:
+                raise GGUFReadError("unsafe GGUF metadata count")
+            for _ in range(metadata_count):
+                checkpoint()
+                key = reader.string()
+                value_type = reader.u32()
+                if key in keys:
+                    if key in values or value_type not in (2, 4, 5, 10):
+                        raise GGUFReadError("Invalid GGUF split metadata")
+                    raw = reader.read(_TYPE_SIZES[value_type])
+                    values[key] = int.from_bytes(raw, "little", signed=value_type == 5)
+                else:
+                    _skip_split_value(reader, value_type, bound, checkpoint)
+                if stream.tell() > bound:
+                    raise GGUFReadError("GGUF split metadata exceeds inspection bounds")
+    except OSError as error:
+        raise GGUFReadError("cannot open GGUF fragment") from error
+    try:
+        index, count = values["split.no"], values["split.count"]
+    except KeyError as error:
+        raise GGUFReadError("GGUF split index or count is missing") from error
+    tensors = values.get("split.tensors.count")
+    if count < 2 or not 0 <= index < count or (tensors is not None and tensors <= 0):
+        raise GGUFReadError("Invalid GGUF split index or count")
+    return index, count, tensors
+
+
+def _skip_split_value(reader: _Reader, value_type: int, bound: int, checkpoint, depth: int = 0) -> None:
+    if value_type in _TYPE_SIZES:
+        length = _TYPE_SIZES[value_type]
+    elif value_type == _STRING:
+        length = reader.u64()
+        if length > 1 << 20:
+            raise GGUFReadError("unsafe GGUF string length")
+    elif value_type == _ARRAY:
+        element_type = reader.u32()
+        count = reader.u64()
+        if count > 1 << 20 or depth >= 4:
+            raise GGUFReadError("unsafe GGUF array")
+        if element_type in _TYPE_SIZES:
+            length = count * _TYPE_SIZES[element_type]
+        elif element_type in (_STRING, _ARRAY):
+            for _ in range(count):
+                checkpoint()
+                _skip_split_value(reader, element_type, bound, checkpoint, depth + 1)
+            return
+        else:
+            raise GGUFReadError("unsupported GGUF metadata type")
+    else:
+        raise GGUFReadError("unsupported GGUF metadata type")
+    if length > bound - reader.stream.tell():
+        raise GGUFReadError("GGUF split metadata exceeds inspection bounds")
+    reader.stream.seek(length, os.SEEK_CUR)
 
 
 def _read_metadata_string(path: str | Path, field: str) -> str | None:

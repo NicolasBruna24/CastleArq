@@ -79,7 +79,7 @@ def _parse_number(value: str | None) -> float | None:
 
 
 def normalize_openvino_chat_metrics(result: object) -> RuntimeMetrics:
-    """Project scalar statistics for one GenAI generate(ChatHistory) call."""
+    """Project scalar statistics for one GenAI generate call."""
     try:
         perf = getattr(result, "perf_metrics", None)
     except Exception:

@@ -445,6 +445,50 @@ class TestOpenVINOHTTP(unittest.TestCase):
         self.assertEqual(payload["text"], "hello")
         svc_cls.return_value.generate.assert_called()
 
+    def test_openvino_point_gpu_projects_generation_result_and_metrics(self):
+        manifest_path = self._create_verified_openvino_artifact()
+        content_id = json.loads(manifest_path.read_text())["content_id"]
+        evidence = replace(self._make_positive_evidence(), backend="GPU")
+        counter = ("0000:03:00.0", "128", "drm-cycles-ccs")
+        perf = SimpleNamespace(
+            get_num_generated_tokens=lambda: 2,
+            get_generate_duration=lambda: SimpleNamespace(mean=250.0),
+        )
+        with self._make_openvino_runtime_mocks(), mock.patch(
+            "castlearq.openvino_compatibility.observe_openvino_read", return_value=evidence,
+        ), mock.patch(
+            "castlearq.openvino_compatibility.observe_openvino_compile", return_value=evidence,
+        ), mock.patch(
+            "castlearq.openvino_inference._gpu_compute_counters",
+            side_effect=[{counter: 20}, {counter: 40}],
+        ), mock.patch(
+            "castlearq.openvino_inference.sample_xe_telemetry", return_value=None,
+        ):
+            pipeline_factory = sys.modules["openvino_genai"].LLMPipeline
+            pipeline = pipeline_factory.return_value
+            pipeline.generate.return_value = SimpleNamespace(texts=["hello"], perf_metrics=perf)
+            status, payload, _ = self.h.post("/v1/openvino/infer", {
+                "model_id": "verified-ov-model",
+                "artifact_id": content_id,
+                "content_id": content_id,
+                "prompt": "Hi",
+                "device": "GPU",
+                "max_tokens": 128,
+            })
+
+        pipeline_factory.assert_called_once_with(str(manifest_path.parent), "GPU")
+        pipeline.generate.assert_called_once_with("Hi", max_new_tokens=128)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["text"], "hello")
+        self.assertEqual(payload["requested_device"], "GPU")
+        self.assertEqual(payload["effective_device"], "GPU (PCI 0000:03:00.0)")
+        metrics = payload["runtime_metrics"]
+        self.assertEqual(metrics["source"], "openvino_genai")
+        self.assertEqual(metrics["scope"], "point_inference")
+        self.assertEqual(metrics["requested_device"], "GPU")
+        self.assertEqual(metrics["generated_tokens"], 2)
+        self.assertEqual(metrics["generation_time_seconds"], 0.25)
+
     def test_openvino_infer_with_artifact_id(self):
         """Selección explícita por artifact_id en /v1/openvino/infer."""
         manifest_path = self._create_verified_openvino_artifact()
@@ -620,7 +664,7 @@ class TestOpenVINOEndToEnd(unittest.TestCase):
         self.assertIn("text", payload)
         self.assertEqual(payload["device"], "GPU")
         self.assertEqual(payload["requested_device"], "GPU")
-        self.assertEqual(payload["effective_device"], "unverified")
+        self.assertRegex(payload["effective_device"], r"^(unverified|GPU \(PCI [0-9a-f:.]+\))$")
         self.assertIn("initialization_status", payload)
         self.assertEqual(payload["initialization_status"], "ok")
         self.assertIn("finish_reason", payload)

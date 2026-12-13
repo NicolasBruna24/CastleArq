@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import glob
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -151,6 +152,38 @@ def sample_xe_telemetry() -> dict | None:
     if not samples:
         return None
     return {"source": "sysfs:hwmon:xe", "available": True, "samples": samples}
+
+
+def _gpu_compute_counters() -> dict[tuple[str, str, str], int]:
+    """Return per-client Intel Xe render/compute counters of this process."""
+    counters = {}
+    try:
+        descriptors = tuple(Path("/proc/self/fdinfo").iterdir())
+    except OSError:
+        return counters
+    for fd in descriptors:
+        try:
+            fields = dict(line.split(":\t", 1) for line in fd.read_text().splitlines() if ":\t" in line)
+        except OSError:
+            continue
+        pci, client = fields.get("drm-pdev", ""), fields.get("drm-client-id", "")
+        if (fields.get("drm-driver") != "xe" or not client.isdecimal()
+                or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", pci)):
+            continue
+        for key, raw in fields.items():
+            if re.fullmatch(r"drm-(engine|cycles)-(render|compute|rcs|ccs)\d*", key):
+                value = re.fullmatch(r"(\d+)(?: ns)?", raw.strip())
+                if value:
+                    counter = (pci, client, key)
+                    counters[counter] = max(counters.get(counter, 0), int(value[1]))
+    return counters
+
+
+def _observed_gpu(before, after) -> str:
+    devices = {key[0] for key, value in after.items() if key in before and value > before[key]}
+    if len(devices) == 1:
+        return f"GPU (PCI {next(iter(devices))})"
+    return "unverified"
 
 
 class OpenVINOInferenceService:
@@ -391,6 +424,9 @@ class OpenVINOInferenceService:
 
         with self._pipeline_lock:
             pipeline = self._load_prepared_pipeline(preparation)
+            verify_gpu = device == "GPU" and history is None
+            counters_before = _gpu_compute_counters() if verify_gpu else {}
+            before = sample_xe_telemetry()
             try:
                 inputs = prompt if history is None else self._chat_history(history, prompt)
                 if cancellation is None:
@@ -405,19 +441,20 @@ class OpenVINOInferenceService:
                 raise
             except Exception as exc:
                 raise GenerationError(str(exc)) from exc
-            before = sample_xe_telemetry()
+            effective_device = _observed_gpu(counters_before, _gpu_compute_counters()) if verify_gpu else "unverified"
             after = sample_xe_telemetry()
             return OpenVINOGenerationResult(
                 text=text,
                 device=device,
                 requested_backend=device,
                 initialization_status="ok",
-                effective_device="unverified",
+                effective_device=effective_device,
                 requested_device=device,
                 available_devices=self._available_openvino_devices(),
                 physical_telemetry={"before": before, "after": after},
                 finish_reason=finish_reason,
-                metrics=normalize_openvino_chat_metrics(result) if device == "CPU" and history is not None else None,
+                metrics=normalize_openvino_chat_metrics(result)
+                if history is None or device == "CPU" else None,
             )
 
     def _generate_cancellable(self, pipeline, inputs, max_new_tokens: int, cancellation: threading.Event):

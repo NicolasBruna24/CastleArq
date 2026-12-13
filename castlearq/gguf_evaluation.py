@@ -157,6 +157,8 @@ def evaluate_gguf_artifact(
     physical_path: Path = resolved.path
     artifact: ArtifactSpec = resolved.artifact
     spec: ModelSpec = resolved.model
+    if artifact.is_split_gguf:
+        raise GGUEvaluationError("Split GGUF execution requires verified runtime evidence for the whole set")
 
     # --- Integrity verification ---------------------------------------
     # Verify the physical bytes against the declared content_id before
