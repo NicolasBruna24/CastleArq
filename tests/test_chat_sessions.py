@@ -1376,7 +1376,7 @@ class LifecycleHardeningTests(AdmissionDefault):
             with lock:
                 launches.append(1)
             started.set()
-            release.wait(timeout=10)
+            release.wait()
             return ChatSessionOpened(session=FakeSession(), model_id="m")
 
         outcomes = {}
@@ -1385,16 +1385,16 @@ class LifecycleHardeningTests(AdmissionDefault):
             def create(i):
                 outcomes[i] = self._post_create(h)
 
-            threads = self._spawn(3, lambda i: (lambda i=i: create(i)))
-            self.assertTrue(started.wait(timeout=10))
-            # While one launch is in flight the lock is held: every other
-            # create is refused immediately, with no queue behind it.
-            for _ in range(20):
-                if 409 in [s for s, _, _ in outcomes.values()]:
-                    break
-                time.sleep(0.01)
-            release.set()
-            self._join_all(threads)
+            first = self._spawn(1, lambda _: lambda: create(0))
+            try:
+                self.assertTrue(started.wait(timeout=10))
+                # Keep the first launch in flight until both contending
+                # requests have received their response.
+                contenders = self._spawn(2, lambda i: lambda: create(i + 1))
+                self._join_all(contenders)
+            finally:
+                release.set()
+                self._join_all(first)
         codes = sorted(status for status, _, _ in outcomes.values())
         self.assertEqual(codes.count(409), 2)
         self.assertEqual(codes.count(201), 1)

@@ -124,6 +124,7 @@ import logging
 import re
 import select
 import signal
+import sys
 import threading
 import time
 import uuid
@@ -143,7 +144,7 @@ from ._prolonged_chat import (
 from ._resident_context import ResidentContextEstimateError
 from .chat import (
     DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
-    ChatContextLimitError, ChatSessionClosedError, ChatSessionConfigError, ChatSessionError,
+    ChatContextLimitError, ChatResponseMissingError, ChatSessionClosedError, ChatSessionConfigError, ChatSessionError,
     ChatTokenLimitError, ChatTurn, ChatTurnInterrupted, ObservedLlamaServerChatSession,
     OpenVINOChatTurnCancelled,
     OpenVINOChatAuthorizationError, OpenVINOChatSession, observed_chat_messages,
@@ -176,14 +177,16 @@ from .runtime_artifact_evidence import RuntimeArtifactEvidence
 from .runtime_devices import RuntimeDevice
 from .model_catalog import get_catalog
 from .model_identity import downloadable_locator
-from .model_store import ModelStore, StoredArtifact
+from .model_hub_http import ModelHubHTTP, PREFIX as MODEL_HUB_PREFIX
+from .model_store import ModelStore, StoredArtifact, UnsafePathError
 from .version import get_version
-from .models import ModelSpec
+from .models import ArtifactState, ModelSpec
 from .runtimes import RuntimeAvailability
-from .gguf_reader import has_chat_template
+from .gguf_reader import GGUFReadError, has_chat_template
 from .runtime_artifact_observer import (
     _GenerationHTTPDeadline,
-    OBSERVED_CHAT_DEFAULT_CONTEXT, OBSERVED_CHAT_MAX_TOKENS,
+    OBSERVED_CHAT_DEFAULT_CONTEXT, OBSERVED_CHAT_DEFAULT_TOKENS, OBSERVED_CHAT_MAX_TOKENS,
+    ObservedChatContextPolicy, observed_chat_max_tokens,
     GGUFLoadTarget, LlamaServerLoadObserver, RuntimeContextLimitError, RuntimeContextMismatchError,
     RuntimeContextProfileError, RuntimeContextVerificationError,
     RuntimeObservationError, RuntimeResourceError, VerifiedGGUFLoad,
@@ -414,6 +417,9 @@ class ArtifactDTO:
     artifact_id: str | None
     content_id: str | None
     message: str | None
+    split: dict[str, object] | None = None
+    single_gguf: bool = field(default=False, repr=False, compare=False)
+    manifest_path: Path | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -427,6 +433,7 @@ class ArtifactDTO:
             "artifact_id": self.artifact_id,
             "content_id": self.content_id,
             "message": self.message,
+            **({"split": self.split} if self.split is not None else {}),
         }
 
 
@@ -1146,7 +1153,7 @@ def _execution_projection(
 
 
 def _runtime_metrics_projection(
-    metrics: RuntimeMetrics | None,
+    metrics: RuntimeMetrics | None, *, openvino_device: str = "CPU", openvino_scope: str = "turn",
 ) -> dict[str, object] | None:
     """Allow-list projection of ``RuntimeMetrics`` (observability v1).
 
@@ -1173,8 +1180,8 @@ def _runtime_metrics_projection(
             "tpot_seconds": metrics.tpot_seconds,
             "inference_time_seconds": metrics.inference_time_seconds,
             "request_time_seconds": metrics.request_time_seconds,
-            "requested_device": "CPU",
-            "scope": "turn",
+            "requested_device": openvino_device,
+            "scope": openvino_scope,
         } if metrics.source is RuntimeMetricSource.OPENVINO_GENAI else {}),
     }
 
@@ -1264,12 +1271,24 @@ def _chat_context_capabilities(
     policy = observer.chat_context_policy(resolved.path)
     if policy is None:
         return None
+    return _chat_context_projection(policy, devices)
+
+
+def _chat_context_projection(policy: ObservedChatContextPolicy, devices: list[str]) -> dict[str, object]:
     return {
         "default_tokens": OBSERVED_CHAT_DEFAULT_CONTEXT,
         "profiles": {device: policy.validated_profiles() for device in devices},
         "pending": {device: [4096] if policy.max_tokens >= 4096 else [] for device in devices},
         "flexible": {device: policy.capabilities() for device in devices},
     }
+
+
+_DAILY_GGUF_OUTPUT_TOKENS = 768
+
+
+def _daily_gguf_profile(observer: LlamaServerLoadObserver, content_id: str | None, device: str | None, context: int | None) -> bool:
+    return (content_id == EXPERIMENTAL_TARGET.content_id and device == EXPERIMENTAL_TARGET.device and context == EXPERIMENTAL_TARGET.slot
+            and observer.supports_prolonged_chat(content_id))
 
 
 def _execution_evidence_projection(
@@ -1439,6 +1458,24 @@ def _artifact_dto(entry: StoredArtifact) -> ArtifactDTO:
         artifact_id=artifact.artifact_id,
         content_id=artifact.content_id,
         message=entry.message,
+        manifest_path=entry.manifest_path,
+        single_gguf=(
+            artifact.backend == "gguf" and (artifact.format or "").strip().lower() == "gguf"
+            and not artifact.is_split_gguf and not artifact.is_bundle
+        ),
+        split=({
+            "entrypoint": artifact.filename,
+            "package_content_id": artifact.package_content_id,
+            "size_bytes": sum(part.size_bytes for part in artifact.gguf_parts),
+            "files": [
+                {
+                    "filename": part.filename, "size_bytes": part.size_bytes,
+                    "declared_sha256": part.declared_sha256, "content_id": part.content_id,
+                }
+                for part in artifact.gguf_parts
+            ],
+            "execution_available": False,
+        } if artifact.gguf_parts else None),
     )
 
 
@@ -1495,6 +1532,7 @@ class _ObservedOpening:
     new_resident_session: Callable[..., ObservedLlamaServerChatSession] | None = None
     sanitize: Callable[[Callable[[], None], float], None] | None = None
     reoffer: Callable[[Callable[[], None], float], float] | None = None
+    admission: EvaluationAdmission | None = None
 
 
 class _ObservedOpenError(Exception):
@@ -1502,6 +1540,41 @@ class _ObservedOpenError(Exception):
         super().__init__("Observed chat could not be opened")
         self.status = status
         self.body = body
+
+
+def _gguf_chat_error(error: _ObservedOpenError) -> dict[str, object]:
+    """Public diagnostic for per-request GGUF chat, without runtime exception text."""
+    code = error.body["error_code"]
+    phase, action = {
+        "CHAT_GGUF_SELECTION_REQUIRED": ("selection", "select_registered_artifact"),
+        "CHAT_GGUF_ARTIFACT_INVALID": ("evaluation", "validate_registered_artifact"),
+        "CHAT_GGUF_FORMAT_UNSUPPORTED": ("evaluation", "select_single_gguf_with_chat_template"),
+        ERROR_CODE_MODEL_NOT_FOUND: ("selection", "refresh_artifact_inventory"),
+        "CHAT_VULKAN_UNAVAILABLE": ("selection", "select_offered_vulkan_device"),
+        "CHAT_VULKAN_IDENTITY_MISMATCH": ("selection", "refresh_device_offer"),
+        "CHAT_CONTEXT_NOT_SUPPORTED": ("preparation", "choose_supported_context"),
+        "CHAT_CONTEXT_EXCEEDED": ("preparation", "reduce_history_or_adjust_context"),
+        "CHAT_CONTEXT_RESOURCES_UNAVAILABLE": ("preparation", "free_memory_or_reduce_context"),
+        ERROR_CODE_LOCK_BUSY: ("preparation", "close_active_session_or_wait"),
+        ERROR_CODE_ADMISSION_NOT_EVALUATED: ("evaluation", "validate_registered_artifact"),
+        ERROR_CODE_ADMISSION_INSUFFICIENT_EVIDENCE: ("admission", "inspect_compatibility_evidence"),
+        ERROR_CODE_MODEL_INCOMPATIBLE: ("admission", "inspect_compatibility_evidence"),
+    }.get(code, ("preparation", "inspect_runtime_diagnostics"))
+    return _error_body(
+        code, f"GGUF chat rejected during {phase}",
+        status="rejected", phase=phase, recommended_action=action,
+        **{key: error.body[key] for key in ("admission", "requested_context_size", "effective_context_size")
+           if key in error.body},
+    )
+
+
+def _matches_gguf_selection(artifact, request: ChatSessionRequestDTO) -> bool:
+    return (
+        artifact.model_id == request.model_id and artifact.artifact_id == request.artifact_id
+        and artifact.content_id == request.content_id
+        and (request.filename is None or artifact.filename == request.filename)
+        and (request.quantization is None or artifact.quantization == request.quantization)
+    )
 
 
 def _read_bounded_body(connection, source, length: int, deadline: float) -> bytes:
@@ -1544,8 +1617,10 @@ def _make_handler(
     server_load_observer: LlamaServerLoadObserver | None = None,
     observed_content_id: str | None = None,
     *,
+    observed_vulkan_chat: bool = False,
     observed_chat_max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
     pilot_policy: ProlongedChatPolicy | None = None,
+    model_hub: ModelHubHTTP | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Build a handler class with the injected core dependencies."""
     from urllib.parse import urlsplit
@@ -1611,6 +1686,31 @@ def _make_handler(
                 return True
             return False
 
+        def log_request(self, code="-", size="-") -> None:
+            if getattr(self, "_model_hub_request", False) or self.path.startswith(MODEL_HUB_PREFIX + "/"):
+                self.log_message("Model Hub request HTTP %s", code)
+                return
+            super().log_request(code, size)
+
+        def _dispatch_model_hub(self, method: str) -> bool:
+            target = urlsplit(self.path)
+            if model_hub is None or not target.path.startswith(MODEL_HUB_PREFIX + "/"):
+                return False
+            self._model_hub_request = True
+            self.close_connection = True
+            if target.netloc or target.scheme or target.fragment:
+                self._send_json(400, _error_body(ERROR_CODE_REQUEST_INVALID, "Invalid request target"))
+            elif not _local_stream_client(self.server.server_address, self.client_address, self.headers):
+                self._send_json(403, _error_body("MODEL_HUB_FORBIDDEN", "Model Hub requires a local client"))
+            elif method == "GET" and (
+                self.headers.get_all("Transfer-Encoding")
+                or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+            ):
+                self._send_json(400, _error_body(ERROR_CODE_REQUEST_INVALID, "GET requests must not include a body"))
+            else:
+                model_hub.dispatch(self, method, target.path, target.query)
+            return True
+
         def _dispatch_get(self) -> None:
             path = urlsplit(self.path).path
             if path == "/health":
@@ -1645,9 +1745,44 @@ def _make_handler(
                             item["openvino_chat_devices"] = openvino_devices
                             item["chat_restore_supported"] = True
                     if (
+                        observed_vulkan_chat and vulkan is not None
+                        and dto.single_gguf
+                        and dto.model_id and dto.artifact_id and dto.content_id
+                        and dto.state in ("downloaded", "verified")
+                    ):
+                        policy = None
+                        if dto.manifest_path is not None and dto.filename and isinstance(store, ModelStore):
+                            try:
+                                path = store._safe_child(dto.manifest_path.parent, dto.filename)
+                                safe = store._safe_existing_path(path)
+                                if safe.is_file():
+                                    policy = server_load_observer.chat_context_policy(safe)
+                            except (UnsafePathError, OSError, ValueError):
+                                pass
+                        context = OBSERVED_CHAT_DEFAULT_CONTEXT
+                        tokens = OBSERVED_CHAT_DEFAULT_TOKENS
+                        if policy is not None:
+                            item["chat_context"] = _chat_context_projection(policy, [vulkan.identifier])
+                            slot = EXPERIMENTAL_TARGET.slot
+                            if policy.max_tokens >= slot and _daily_gguf_profile(
+                                server_load_observer, dto.content_id, vulkan.identifier, slot,
+                            ):
+                                context, tokens = slot, _DAILY_GGUF_OUTPUT_TOKENS
+                        item["gguf_chat"] = {
+                            "mode": _OBSERVED_CHAT_MODE, "status": "evaluation_pending",
+                            "runtime": {"family": "llama.cpp", "version": server_load_observer.capability.version},
+                            "backend": "Vulkan",
+                            "device": {**_device_projection(vulkan),
+                                       "device_fingerprint": _chat_device_fingerprint(vulkan)},
+                            "default_context_tokens": context,
+                            "default_max_tokens": tokens,
+                            "max_tokens": observed_chat_max_tokens(context),
+                        }
+                    if (
                         server_load_observer is not None and observed_content_id is not None
                         and dto.content_id == observed_content_id
                         and (dto.format or "").strip().lower() == "gguf"
+                        and dto.split is None
                         and dto.state in ("downloaded", "verified")
                     ):
                         item["chat_restore_supported"] = True
@@ -1707,7 +1842,7 @@ def _make_handler(
 
         def do_GET(self) -> None:  # noqa: N802 (http.server naming)
             try:
-                if self._reject_body():
+                if self._dispatch_model_hub("GET") or self._reject_body():
                     return
                 self._dispatch_get()
             except (BrokenPipeError, ConnectionResetError):
@@ -1895,11 +2030,11 @@ def _make_handler(
             """Resolve the run target before strict evaluation and admission."""
             observer = (
                 server_load_observer
-                if observed_content_id is None or request.content_id == observed_content_id
+                if not observed_vulkan_chat and (observed_content_id is None or request.content_id == observed_content_id)
                 else None
             )
             if (
-                observer is None and server_load_observer is not None
+                observer is None and server_load_observer is not None and not observed_vulkan_chat
                 and server_load_observer.vulkan_device is not None and request.backend == "Vulkan"
             ):
                 self._send_json(422, _error_body(
@@ -2158,7 +2293,7 @@ def _make_handler(
                     _error_body(ERROR_CODE_LOCK_BUSY, "another execution is already running"),
                 )
                 return
-            observed = server_load_observer is not None and (
+            observed = server_load_observer is not None and not observed_vulkan_chat and (
                 observed_content_id is None or request.content_id == observed_content_id
             )
             try:
@@ -2249,10 +2384,25 @@ def _make_handler(
             tools: bool = False,
         ) -> _ObservedOpening:
             observer = server_load_observer
-            if observer is None or observed_content_id is None or request.content_id != observed_content_id:
+            content_id = request.content_id if observed_vulkan_chat else observed_content_id
+            if observer is None or content_id is None or request.content_id != content_id:
                 raise _ObservedOpenError(422, _error_body(
                     "CHAT_OBSERVED_UNAVAILABLE", "Observed GGUF chat is not configured for this content"
                 ))
+            if observed_vulkan_chat:
+                if not all(re.fullmatch(r"[0-9a-f]{64}", value or "")
+                           for value in (request.artifact_id, request.content_id)):
+                    raise _ObservedOpenError(400, _error_body(
+                        "CHAT_GGUF_SELECTION_REQUIRED", "Exact artifact_id and content_id are required",
+                    ))
+                if request.device == "CPU":
+                    raise _ObservedOpenError(422, _error_body("CHAT_VULKAN_UNAVAILABLE", "Select Vulkan"))
+                if request.device_fingerprint is None:
+                    raise _ObservedOpenError(422, _error_body(
+                        "CHAT_VULKAN_IDENTITY_MISMATCH", "A current device fingerprint is required",
+                    ))
+                if request.context_size is None:
+                    request = replace(request, context_size=OBSERVED_CHAT_DEFAULT_CONTEXT)
             vulkan = observer.vulkan_device if request.device != "CPU" else None
             if request.device != "CPU" and (vulkan is None or vulkan.identifier != request.device):
                 raise _ObservedOpenError(422, _error_body(
@@ -2290,6 +2440,7 @@ def _make_handler(
             pid: int | None = None
             context_tokens: int | None = None
             execution_evidence = None
+            admission = None
             stop_owned = None
             verify_offer = None
             resident_controls = None
@@ -2299,7 +2450,7 @@ def _make_handler(
                 resolved: ResolvedModelArtifact | None = None, *, operation: ProlongedTurn | None = None,
                 recheck: tuple[Callable[[], None], float] | None = None,
             ) -> VerifiedGGUFLoad:
-                nonlocal receipt, pid, execution_evidence
+                nonlocal receipt, pid, execution_evidence, admission
                 if operation is not None and operation.single_use:
                     operation.check(client=True)
                 if recheck is not None:
@@ -2312,7 +2463,7 @@ def _make_handler(
                 if recheck is not None:
                     recheck[0]()
                 artifact = resolved.artifact
-                if (artifact.format or "").strip().lower() != "gguf" or artifact.content_id != observed_content_id:
+                if (artifact.format or "").strip().lower() != "gguf" or artifact.content_id != content_id:
                     raise ExecutePreparationError("Persistent chat requires the configured GGUF content")
                 observation_error: RuntimeObservationError | OSError | None = None
 
@@ -2374,6 +2525,7 @@ def _make_handler(
                 _check_admission(prepared.admission)
                 _validate_prepared_evaluation(prepared)
                 validate_admission_content_binding(prepared.admission, prepared.destination.artifact)
+                admission = prepared.admission
                 if receipt is None or prepared.evaluation.verified_load is not receipt:
                     raise ExecutePreparationError("Persistent chat has no valid evidence for the prepared destination")
                 evidence = receipt.evidence_for(receipt.target)
@@ -2396,12 +2548,32 @@ def _make_handler(
                     request.model_id, quantization=request.quantization, filename=request.filename,
                     artifact_id=request.artifact_id, content_id=request.content_id,
                 )
-                if (
-                    (resolved.artifact.format or "").strip().lower() != "gguf"
-                    or resolved.path is None
-                    or (getattr(store, "protected_gguf", None) is None and not has_chat_template(resolved.path))
+                if observed_vulkan_chat and (
+                    resolved.artifact.backend != "gguf" or resolved.artifact.is_split_gguf
+                    or resolved.artifact.is_bundle
+                    or not _matches_gguf_selection(resolved.artifact, request)
                 ):
+                    raise _ObservedOpenError(422, _error_body(
+                        "CHAT_GGUF_FORMAT_UNSUPPORTED", "A matching registered single GGUF is required",
+                    ))
+                has_template = False
+                if (resolved.artifact.format or "").strip().lower() == "gguf" and resolved.path is not None:
+                    try:
+                        has_template = getattr(store, "protected_gguf", None) is not None or has_chat_template(resolved.path)
+                    except GGUFReadError:
+                        if not observed_vulkan_chat:
+                            raise
+                if not has_template:
+                    if observed_vulkan_chat:
+                        raise _ObservedOpenError(422, _error_body(
+                            "CHAT_GGUF_FORMAT_UNSUPPORTED", "A readable GGUF with a local chat template is required",
+                        ))
                     raise ExecutePreparationError("Persistent GGUF chat requires a model chat template")
+                if observed_vulkan_chat:
+                    policy = observer.chat_context_policy(resolved.path)
+                    if policy is None:
+                        raise RuntimeContextProfileError("GGUF context could not be established")
+                    policy.validate(request.context_size)
                 if opening_check is not None:
                     opening_check()
                 authorized_load = authorize(resolved)
@@ -2465,6 +2637,11 @@ def _make_handler(
                         pilot_policy=candidate_policy,
                         quarantine=observer.quarantine_prolonged_chat if candidate_policy is not None else None,
                         client_managed=opening_check is not None, sanitize=sanitize,
+                        require_visible_text=observed_vulkan_chat and candidate_policy is None,
+                        default_max_tokens=_DAILY_GGUF_OUTPUT_TOKENS if (
+                            observed_vulkan_chat and candidate_policy is None and
+                            _daily_gguf_profile(observer, content_id, request.device, context_tokens)
+                        ) else OBSERVED_CHAT_DEFAULT_TOKENS,
                     )
 
                 if resident and resident_controls is None:
@@ -2472,6 +2649,18 @@ def _make_handler(
                 session = new_session()
             except ModelArtifactResolutionError as error:
                 scope.close()
+                if observed_vulkan_chat:
+                    for entry in store.list_artifacts():
+                        if entry.artifact is None or not _matches_gguf_selection(entry.artifact, request):
+                            continue
+                        checked = store.inspect_manifest(entry.manifest_path, verify=True)
+                        if checked.state is ArtifactState.FAILED:
+                            raise _ObservedOpenError(422, _error_body(
+                                "CHAT_GGUF_ARTIFACT_INVALID", "Registered files failed integrity or safety checks",
+                            )) from None
+                    raise _ObservedOpenError(404, _error_body(
+                        ERROR_CODE_MODEL_NOT_FOUND, "No executable registered artifact matches the selection",
+                    )) from None
                 raise _ObservedOpenError(404, _error_body(ERROR_CODE_MODEL_NOT_FOUND, str(error)))
             except ExecuteAdmissionDeniedError as error:
                 scope.close()
@@ -2508,7 +2697,7 @@ def _make_handler(
                 raise
             if not resident:
                 return _ObservedOpening(session, resolved.model.model_id, execution_evidence,
-                                        authorized_load.observed_at, verify_offer)
+                                        authorized_load.observed_at, verify_offer, admission=admission)
             assert resident_controls is not None
 
             def reoffer(check: Callable[[], None], end: float) -> float:
@@ -2528,13 +2717,14 @@ def _make_handler(
                     request, log_message=self.log_message, log_error=self.log_error,
                 )
             except _ObservedOpenError as error:
-                self._send_json(error.status, error.body)
+                self._send_json(error.status, _gguf_chat_error(error) if observed_vulkan_chat else error.body)
                 return
             self._register_chat_session(
                 ChatSessionOpened(opened.session, opened.model_id), mode=_OBSERVED_CHAT_MODE,
                 device=request.device if request.device != "CPU" or request.initial_turns is not None else None,
                 restored_turn_count=len(request.initial_turns) if request.initial_turns is not None else None,
                 device_fingerprint=request.device_fingerprint, execution_evidence=opened.execution_evidence,
+                admission=opened.admission if observed_vulkan_chat else None,
             )
 
         def _open_openvino_chat(self, request: ChatSessionRequestDTO) -> None:
@@ -2888,6 +3078,7 @@ def _make_handler(
             self, opened: ChatSessionOpened, *, mode: str | None = None, device: str | None = None,
             restored_turn_count: int | None = None, device_fingerprint: str | None = None,
             execution_evidence: dict[str, object] | None = None,
+            admission: EvaluationAdmission | None = None,
         ) -> None:
             # Register only after a successful launch; never a partial entry.
             session_id = str(uuid.uuid4())
@@ -2939,7 +3130,10 @@ def _make_handler(
                 execution_evidence=execution_evidence,
             )
             try:
-                self._send_json(201, dto.to_create_json())
+                payload = dto.to_create_json()
+                if admission is not None:
+                    payload["admission"] = _admission_body(admission)
+                self._send_json(201, payload)
             except (BrokenPipeError, ConnectionResetError):
                 if mode in (_OBSERVED_CHAT_MODE, _OPENVINO_CHAT_MODE):
                     try:
@@ -3258,6 +3452,10 @@ def _make_handler(
                             409, _error_body(ERROR_CODE_LOCK_BUSY, "chat session is closed")
                         )
                     return
+                except ChatResponseMissingError as error:
+                    code = "CHAT_OUTPUT_LIMIT" if error.output_limit else "CHAT_NO_VISIBLE_RESPONSE"
+                    respond(422, _error_body(code, str(error)))
+                    return
                 except ChatContextLimitError as error:
                     if error.restriction is None:
                         generation_diagnostics.reject_context()
@@ -3354,6 +3552,8 @@ def _make_handler(
             response = dto.to_dict()
             if request.operation_id:
                 response["operation_id"] = request.operation_id
+            if turn.finish_reason in ("stop", "length"):
+                response["finish_reason"] = turn.finish_reason
             if entry.mode == _OBSERVED_CHAT_MODE and turn.metrics is not None:
                 response["runtime_metrics"] = _runtime_metrics_projection(turn.metrics)
                 if entry.device is not None:
@@ -3373,6 +3573,8 @@ def _make_handler(
 
         def do_POST(self) -> None:  # noqa: N802 (http.server naming)
             try:
+                if self._dispatch_model_hub("POST"):
+                    return
                 path = urlsplit(self.path).path
                 if path == "/v1/run":
                     self._handle_run()
@@ -3646,6 +3848,7 @@ def _make_handler(
                     return
 
                 # 11. Build the HTTP response.
+                metrics = getattr(generation_result, "metrics", None)
                 self._send_json(
                     200,
                     {
@@ -3662,6 +3865,9 @@ def _make_handler(
                         else None,
                         "initialization_status": generation_result.initialization_status,
                         "finish_reason": generation_result.finish_reason,
+                        **({"runtime_metrics": _runtime_metrics_projection(
+                            metrics, openvino_device=device, openvino_scope="point_inference",
+                        )} if metrics is not None else {}),
                     },
                 )
             finally:
@@ -3715,15 +3921,18 @@ def _make_handler(
 class _APIServer(ThreadingHTTPServer):
     daemon_threads = False
     allow_reuse_address = True
+    _model_hub: ModelHubHTTP | None = None
 
     def __init__(
         self,
         *args: Any,
         chat_registry: _ChatSessionRegistry | None = None,
+        model_hub: ModelHubHTTP | None = None,
         **kwargs: Any,
     ) -> None:
         # TCPServer calls server_close if socket binding or activation fails.
         self._chat_registry: _ChatSessionRegistry | None = None
+        self._model_hub = model_hub
         #: Shared OpenVINO inference service, created lazily on first request.
         #: Reusing a single instance allows the LLMPipeline cache to survive
         #: across HTTP requests, avoiding repeated (~5s) model initializations.
@@ -3740,6 +3949,8 @@ class _APIServer(ThreadingHTTPServer):
         if registry is not None:
             registry.begin_shutdown()
         super().server_close()
+        if self._model_hub is not None:
+            self._model_hub.close()
         service = self._openvino_service
         if service is not None:
             try:
@@ -3849,6 +4060,7 @@ def build_server(
     chat_registry: _ChatSessionRegistry | None = None,
     server_load_observer: LlamaServerLoadObserver | None = None,
     observed_content_id: str | None = None,
+    observed_vulkan_chat: bool = False,
     observed_chat_max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
     pilot_policy: ProlongedChatPolicy | None = None,
     openai_compatible: bool = False,
@@ -3871,6 +4083,16 @@ def build_server(
     never cached). Keeping an injection point for a pipeline this route no
     longer uses would be a misleading second way to configure execution.
     """
+    if observed_vulkan_chat:
+        device = server_load_observer.vulkan_device if server_load_observer is not None else None
+        if (
+            sys.platform != "linux" or device is None or device.backend != "Vulkan"
+            or _chat_device_fingerprint(device) is None
+            or observed_content_id is not None or pilot_policy is not None or openai_compatible
+        ):
+            raise APIConfigurationError(
+                "General observed GGUF chat requires Linux and a configured, verified Vulkan observer without a pinned model or pilot"
+            )
     if openai_resident and (not openai_compatible or pilot_policy is None or pilot_policy.reasoning_mode != "direct"):
         raise APIConfigurationError("Resident OpenAI mode requires the Direct observed GGUF adapter")
     if protected_gguf is not None and (not openai_resident or not isinstance(protected_gguf, ProtectedGGUF)):
@@ -3893,7 +4115,7 @@ def build_server(
     except ValueError as error:
         raise APIConfigurationError(str(error)) from error
     if observed_chat_max_message_bytes != DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES and (
-        server_load_observer is None or observed_content_id is None
+        server_load_observer is None or (observed_content_id is None and not observed_vulkan_chat)
     ):
         raise APIConfigurationError("An expanded message limit requires configured observed GGUF chat")
     if server_load_observer is not None and port == server_load_observer.capability.server_port:
@@ -3950,11 +4172,14 @@ def build_server(
             raise APIConfigurationError("Direct GGUF chat requires its verified local model and runtime") from error
     if chat_registry is None:
         chat_registry = _ChatSessionRegistry()
+    model_hub = None if openai_compatible else ModelHubHTTP(store)
     handler = _make_handler(
         specs, store, get_version(), threading.Lock(),
         chat_dependencies, chat_registry, server_load_observer, observed_content_id,
+        observed_vulkan_chat=observed_vulkan_chat,
         observed_chat_max_message_bytes=observed_chat_max_message_bytes,
         pilot_policy=pilot_policy,
+        model_hub=model_hub,
     )
     if openai_compatible:
         pinned = EXPERIMENTAL_TARGET
@@ -3983,7 +4208,9 @@ def build_server(
             **({"allow_tools": True} if openai_tools else {}),
             **({"default_max_tokens": openai_default_max_tokens} if openai_default_max_tokens is not None else {}),
         )
-    return _APIServer((resolved_host, port), handler, chat_registry=chat_registry)
+    return _APIServer(
+        (resolved_host, port), handler, chat_registry=chat_registry, model_hub=model_hub,
+    )
 
 
 def serve(
@@ -3995,6 +4222,7 @@ def serve(
     chat_dependencies: ChatDependencies | None = None,
     server_load_observer: LlamaServerLoadObserver | None = None,
     observed_content_id: str | None = None,
+    observed_vulkan_chat: bool = False,
     observed_chat_max_message_bytes: int = DEFAULT_OBSERVED_CHAT_MAX_MESSAGE_BYTES,
     pilot_policy: ProlongedChatPolicy | None = None,
     openai_compatible: bool = False,
@@ -4009,6 +4237,7 @@ def serve(
         host, port, catalog=catalog, model_store=model_store,
         chat_dependencies=chat_dependencies,
         server_load_observer=server_load_observer, observed_content_id=observed_content_id,
+        observed_vulkan_chat=observed_vulkan_chat,
         observed_chat_max_message_bytes=observed_chat_max_message_bytes,
         pilot_policy=pilot_policy,
         **({"openai_compatible": True, "openai_key": openai_key} if openai_compatible else {}),

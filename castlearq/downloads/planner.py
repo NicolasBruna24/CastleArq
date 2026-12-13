@@ -21,8 +21,11 @@ remote URLs. Download execution belongs to a future phase.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import shutil
+import stat
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -30,6 +33,7 @@ from typing import Callable
 from urllib.parse import unquote, urlparse
 
 from ..model_store import ModelStore, UnsafePathError
+from .control import AcquisitionControl
 from ..models import ArtifactSpec, ArtifactState
 from ..sources.huggingface import _validate_filename, _validate_repository
 from ..sources.huggingface import SourceError
@@ -51,6 +55,10 @@ class DownloadPlan:
     available_bytes: int | None
     required_bytes: int | None
     existing: bool
+    capture_content_id: bool = False
+    staging_key: str | None = None
+    control: AcquisitionControl | None = None
+    remaining_bytes: int | None = None
 
 
 DiskUsageProvider = Callable[[Path], int]
@@ -74,7 +82,71 @@ class DownloadPlanner:
         self.model_store = model_store or ModelStore()
         self.disk_usage_provider = disk_usage_provider
 
-    def plan(self, artifact: ArtifactSpec | None) -> DownloadPlan:
+    @staticmethod
+    def staging_key(artifacts: tuple[ArtifactSpec, ...]) -> str:
+        identity = [[
+            item.model_id, item.source, item.repository, item.revision, item.filename,
+            item.format, item.quantization, item.size_bytes, item.sha256,
+        ] for item in artifacts]
+        return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+    def plan_managed(
+        self, artifacts: tuple[ArtifactSpec, ...], *, control: AcquisitionControl | None = None,
+    ) -> DownloadPlan:
+        try:
+            artifacts = tuple(self._validate_metadata(item) for item in artifacts)
+        except (SourceError, TypeError, ValueError) as error:
+            return self._blocked(artifacts[0], str(error))
+        key = self.staging_key(artifacts)
+        stage = self.model_store.staging_directory(key)
+        total = None
+        remaining = None
+        if all(item.size_bytes is not None for item in artifacts):
+            total = sum(item.size_bytes for item in artifacts)
+            remaining = total - sum(self._staged_bytes(stage, item) for item in artifacts)
+        plan = self.plan(
+            artifacts[0], transfer_bytes=remaining, control=control,
+        )
+        if (
+            plan.status is DownloadPlanStatus.READY and plan.destination is not None
+            and (plan.destination.parent / "manifest.json").exists()
+        ):
+            plan = replace(
+                plan, status=DownloadPlanStatus.BLOCKED,
+                reasons=("Existing library entry cannot be replaced",),
+            )
+        return replace(plan, required_bytes=total, remaining_bytes=remaining, staging_key=key)
+
+    def _staged_bytes(self, stage: Path, artifact: ArtifactSpec) -> int:
+        filename = self.model_store._safe_filename(artifact.filename)
+        for name, complete in ((filename, True), (filename + ".part", False)):
+            try:
+                info = (stage / name).lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise UnsafePathError("Acquisition staging entry must be a regular file")
+            size = info.st_size
+            if complete:
+                return size if artifact.sha256 is not None and size == artifact.size_bytes else 0
+            if artifact.sha256 is not None and size <= artifact.size_bytes:
+                return size
+        return 0
+
+    def file_plan(
+        self, artifact: ArtifactSpec, key: str, control: AcquisitionControl,
+    ) -> DownloadPlan:
+        artifact = self._validate_metadata(artifact)
+        destination = self.model_store.staging_directory(key) / self.model_store._safe_filename(artifact.filename)
+        return DownloadPlan(
+            artifact, destination, DownloadPlanStatus.READY, (), None, artifact.size_bytes, False,
+            capture_content_id=True, staging_key=key, control=control,
+        )
+
+    def plan(
+        self, artifact: ArtifactSpec | None, *, transfer_bytes: int | None = None,
+        control: AcquisitionControl | None = None,
+    ) -> DownloadPlan:
         if not isinstance(artifact, ArtifactSpec):
             return self._blocked(
                 artifact, "Artifact must be an ArtifactSpec"
@@ -102,7 +174,11 @@ class DownloadPlanner:
             f"{destination}.part"
         ).exists()
         if manifest_path.exists():
-            stored = self.model_store.inspect_manifest(manifest_path, verify=True)
+            if control:
+                control.verifying()
+            stored = self.model_store.inspect_manifest(
+                manifest_path, verify=True, **({"checkpoint": control.checkpoint} if control else {})
+            )
             if stored.state in {ArtifactState.DOWNLOADED, ArtifactState.VERIFIED}:
                 stored_revision = (
                     stored.artifact.revision if stored.artifact is not None else None
@@ -194,7 +270,7 @@ class DownloadPlanner:
                 required_bytes=None,
                 existing=existing,
             )
-        if artifact.size_bytes > available:
+        if (artifact.size_bytes if transfer_bytes is None else transfer_bytes) > available:
             return DownloadPlan(
                 artifact=artifact,
                 destination=destination,

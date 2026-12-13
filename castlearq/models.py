@@ -18,6 +18,7 @@
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
+import re
 @dataclass(frozen=True)
 class Quantization:
     name: str
@@ -33,6 +34,45 @@ class ArtifactState(str, Enum):
     DOWNLOADED = "downloaded"
     VERIFIED = "verified"
     FAILED = "failed"
+
+
+GGUF_SPLIT_NAME = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)-([0-9]{5})-of-([0-9]{5})\.gguf")
+MAX_GGUF_SPLIT_FILES = 512
+_GGUF_SPLIT_SUFFIX = re.compile(r"-[0-9]+-of-[0-9]+\.gguf$", re.IGNORECASE)
+
+
+def looks_like_gguf_split(filename: str) -> bool:
+    return _GGUF_SPLIT_SUFFIX.search(filename) is not None
+
+
+@dataclass(frozen=True)
+class GGUFPart:
+    filename: str
+    size_bytes: int
+    declared_sha256: str | None
+    content_id: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.filename, str) or not GGUF_SPLIT_NAME.fullmatch(self.filename)
+            or ".." in self.filename or len(self.filename) > 250
+            or type(self.size_bytes) is not int or self.size_bytes <= 0
+            or not isinstance(self.content_id, str) or not re.fullmatch(r"[0-9a-f]{64}", self.content_id)
+            or (self.declared_sha256 is not None and self.declared_sha256 != self.content_id)
+        ):
+            raise ValueError("Invalid GGUF split manifest entry")
+
+
+def valid_gguf_split_names(names: tuple[str, ...]) -> bool:
+    if not 2 <= len(names) <= MAX_GGUF_SPLIT_FILES:
+        return False
+    first = GGUF_SPLIT_NAME.fullmatch(names[0])
+    if first is None:
+        return False
+    prefix = first[1]
+    return names == tuple(
+        f"{prefix}-{index:05d}-of-{len(names):05d}.gguf" for index in range(1, len(names) + 1)
+    )
 
 
 @dataclass(frozen=True)
@@ -80,17 +120,30 @@ class ArtifactSpec:
 
         # frozen dataclass: use object.__setattr__
         object.__setattr__(self, "backend", derived)
+        if self.gguf_parts:
+            names = tuple(part.filename for part in self.gguf_parts)
+            first = self.gguf_parts[0]
+            if (
+                self.backend != "gguf" or fmt_lower != "gguf" or self.source != "huggingface"
+                or not self.provenance_addressed
+                or not re.fullmatch(r"[0-9a-f]{40}", self.revision or "")
+                or not valid_gguf_split_names(names)
+                or (self.filename, *self.files) != names
+                or self.content_id != first.content_id
+                or self.size_bytes != first.size_bytes or self.sha256 != first.declared_sha256
+                or self.file_checksums != {
+                    part.filename: part.declared_sha256 for part in self.gguf_parts[1:]
+                    if part.declared_sha256 is not None
+                }
+            ):
+                raise ValueError("Inconsistent GGUF split manifest")
+
     quantization: str = "Unknown"
     download_url: str | None = None
     size_bytes: int | None = None
     sha256: str | None = None
     state: ArtifactState = ArtifactState.NOT_DOWNLOADED
-    # B9.67: the physical identity of an imported artifact is the SHA-256 of
-    # its *content*, so `artifact_id` is the digest CastleArq computed rather
-    # than a digest of provenance fields. It is `None` for every catalog or
-    # downloaded artifact, which keeps their existing provenance-derived
-    # identity exactly unchanged and leaves existing stores valid, so no
-    # artifact is migrated.
+    # SHA-256 computed from local bytes, independent of the source checksum.
     #
     # This is NOT `sha256`. `sha256` is an integrity *declaration* to be
     # verified against the file; `content_id` is the identity CastleArq
@@ -104,10 +157,9 @@ class ArtifactSpec:
     #
     # It is *declared provenance metadata*, not an identity and not an
     # integrity proof. By the OD-1 human architectural decision recorded in
-    # the roadmap register (19.7), it deliberately does NOT participate in
-    # `artifact_id`: the addressing identity remains `content_id` when
-    # present, otherwise the provenance-derived digest of
-    # source|repository|filename|quantization. Two artifacts that differ
+    # the roadmap register (19.7), it does not participate in `artifact_id`.
+    # The provenance digest uses source|repository|filename|quantization.
+    # Two artifacts that differ
     # only by revision therefore share an identity, and no existing stored
     # artifact is relocated.
     #
@@ -120,7 +172,26 @@ class ArtifactSpec:
     # B126.4: optional SHA-256 declarations for auxiliary files, keyed by
     # filename. Additive and optional; absent means no declared checksum.
     file_checksums: dict[str, str] = field(default_factory=dict)
+    # A pinned download has a managed address before its local digest exists.
+    # Persist this choice so the address remains stable when content is hashed.
+    provenance_addressed: bool = False
+    gguf_parts: tuple[GGUFPart, ...] = ()
 
+    @property
+    def is_split_gguf(self) -> bool:
+        return (self.format or "").strip().lower() == "gguf" and (
+            bool(self.gguf_parts) or looks_like_gguf_split(self.filename)
+            or any(looks_like_gguf_split(filename) for filename in self.files)
+        )
+
+    @property
+    def package_content_id(self) -> str | None:
+        if not self.gguf_parts:
+            return None
+        digest = hashlib.sha256(b"CastleArq GGUF split v1\0")
+        for part in self.gguf_parts:
+            digest.update(part.filename.encode("ascii") + b"\0" + bytes.fromhex(part.content_id))
+        return digest.hexdigest()
 
     @property
     def is_bundle(self) -> bool:
@@ -128,7 +199,7 @@ class ArtifactSpec:
 
     @property
     def artifact_id(self) -> str:
-        if self.content_id is not None:
+        if self.content_id is not None and not self.provenance_addressed:
             return self.content_id
         value = "|".join(
             (

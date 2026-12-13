@@ -73,10 +73,12 @@ wrapped, matching the convention established at the B9.82 boundary.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
 from .discovery import DiscoveredArtifact, ModelVariant
+from .models import GGUF_SPLIT_NAME, looks_like_gguf_split, valid_gguf_split_names
 
 __all__ = ["DiscoveredSelectionError", "select_discovered_artifact"]
 
@@ -170,6 +172,69 @@ def _iter_discovered(
             raise TypeError("every variant must be a ModelVariant")
         discovered.extend(variant.artifacts)
     return tuple(discovered)
+
+
+def select_single_gguf(
+    variants: tuple[ModelVariant, ...], *, filename: str, revision: str | None = None
+) -> DiscoveredArtifact:
+    """Select an explicit, individually downloadable GGUF."""
+    artifact = select_discovered_artifact(variants, filename=filename, revision=revision)
+    if artifact.format.lower() != "gguf" or looks_like_gguf_split(artifact.filename):
+        raise DiscoveredSelectionError("Select a single-file GGUF; split GGUFs are unsupported")
+    return artifact
+
+
+def select_gguf_files(
+    variants: tuple[ModelVariant, ...], *, filename: str, revision: str | None = None,
+) -> tuple[DiscoveredArtifact, ...]:
+    """Select a single file or the complete ordered split by its entry file."""
+    first = select_discovered_artifact(variants, filename=filename, revision=revision)
+    match = GGUF_SPLIT_NAME.fullmatch(first.filename)
+    if match is None:
+        return (select_single_gguf(variants, filename=filename, revision=revision),)
+    return _validated_split(first, _split_groups(variants)[match[1]])
+
+
+def _split_groups(variants: tuple[ModelVariant, ...]) -> dict[str, list[DiscoveredArtifact]]:
+    groups: dict[str, list[DiscoveredArtifact]] = {}
+    for item in _iter_discovered(variants):
+        match = GGUF_SPLIT_NAME.fullmatch(item.filename)
+        if match is not None:
+            groups.setdefault(match[1], []).append(item)
+    return groups
+
+
+def _validated_split(
+    first: DiscoveredArtifact, group: list[DiscoveredArtifact],
+) -> tuple[DiscoveredArtifact, ...]:
+    parts = tuple(sorted(group, key=lambda item: item.filename))
+    if (
+        first is not parts[0] or not re.fullmatch(r"[0-9a-f]{40}", first.revision or "")
+        or not valid_gguf_split_names(tuple(item.filename for item in parts))
+        or any(
+            item.source != first.source or item.repository != first.repository
+            or item.revision != first.revision or item.declared_quantization != first.declared_quantization
+            or item.format.lower() != "gguf" or not item.declared_size
+            or ".." in item.filename or len(item.filename) > 250
+            for item in parts
+        )
+    ):
+        raise DiscoveredSelectionError(
+            "Select a single-file GGUF or its complete, consistent split using the first fragment"
+        )
+    return parts
+
+
+def available_gguf_splits(
+    variants: tuple[ModelVariant, ...],
+) -> tuple[tuple[DiscoveredArtifact, ...], ...]:
+    result = []
+    for group in _split_groups(variants).values():
+        try:
+            result.append(_validated_split(min(group, key=lambda item: item.filename), group))
+        except DiscoveredSelectionError:
+            continue
+    return tuple(result)
 
 
 def select_discovered_artifact(

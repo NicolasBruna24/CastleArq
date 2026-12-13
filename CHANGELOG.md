@@ -1,5 +1,21 @@
 # CastleArq Core changelog
 
+## 0.10.0
+
+- Added the native Model Hub HTTP workflow for public Hugging Face GGUFs,
+  including paginated discovery, exact selection, planning and verified
+  acquisition with progress, cancellation and eligible partial recovery.
+- Added verified acquisition and registration of split GGUF sets. Split
+  inference remains pending.
+- Extended observed HTTP chat admission to individual GGUFs without a
+  model-specific launch profile. The tested Vulkan profiles use llama-server
+  build 10666 and Intel Arc Pro B70, with up to 16,384 effective tokens in
+  the accredited 27B profile.
+- Accredited OpenVINO GenAI over native HTTP for Qwen3-4B INT4 on Intel Arc
+  Pro B70, with effective device evidence and available runtime telemetry.
+
+See the [0.10.0 release notes](RELEASE-NOTES.md) for scope and limitations.
+
 ## 0.9.0
 
 The Linux CLI, native HTTP service, managed inventory and execution admission

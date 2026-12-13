@@ -149,6 +149,8 @@ from .catalog_query_service import (
     CatalogQueryError,
     CatalogQueryErrorCategory,
 )
+from .discovery_selection import DiscoveredSelectionError
+from .model_hub import ArtifactSelection, acquire_selected, preview_selection, select_preview
 from .discovery import DiscoveryError, ModelDiscovery
 from .admission import EvaluationAdmission
 from .execute_model import (
@@ -1515,6 +1517,7 @@ def _inspect_variants_payload(variants) -> list[dict]:
 def inspect_command(
     repository: str | None,
     *,
+    filename: str | None = None,
     as_json: bool = False,
     out=None,
     err=None,
@@ -1550,13 +1553,16 @@ def inspect_command(
     )
     try:
         variants = tuple(provider.inspect(repository))
-    except DiscoveryError as error:
+        if filename is not None:
+            return _inspect_selected(repository, variants, filename, as_json=as_json, out=out)
+    except (DiscoveryError, DiscoveredSelectionError) as error:
         if as_json:
             return _emit_json_envelope(
                 "inspect",
                 1,
                 {"repository": repository},
                 error=json_output.error("inspect_discovery_failed", str(error)),
+                out=out if filename is not None else None,
             )
         print(f"Inspect error: {error}", file=err)
         return 1
@@ -1601,6 +1607,35 @@ def inspect_command(
             )
             print(f"      Revision: {artifact.revision or 'Unknown'}", file=out)
     print("", file=out)
+    return 0
+
+
+def _inspect_selected(repository, variants, filename, *, as_json, out) -> int:
+    artifacts, candidate = select_preview(variants, filename)
+    artifact = artifacts[0]
+    payload = preview_selection(artifacts, candidate, hardware_provider=detect_hardware)
+    compatibility = payload["compatibility_estimate"]
+    size = artifact.declared_size
+    ram = compatibility["installed_ram_bytes"]
+    screen = compatibility["weights_screen"]
+    license_id = payload["license"].get("value")
+    if as_json:
+        return _emit_json_envelope("inspect", 0, payload, out=out)
+
+    print(f"Repository: {repository} ({artifact.source})", file=out)
+    print(f"License: {license_id or 'Unknown'}", file=out)
+    print(f"Revision: {artifact.revision or 'Unknown'}", file=out)
+    print(f"File: {artifact.filename} ({artifact.format}, {artifact.declared_quantization})", file=out)
+    required = payload["required_disk_bytes"].get("value", "Unknown")
+    print(f"Declared entry size: {size if size is not None else 'Unknown'} / required disk bytes: {required}", file=out)
+    for sibling in artifacts[1:]:
+        print(f"  Fragment: {sibling.filename} ({sibling.declared_size} bytes)", file=out)
+    print(f"Declared SHA-256: {artifact.declared_sha256 or 'Unknown'}", file=out)
+    print(f"Compatibility: insufficient evidence before local evaluation (CPU weights: {screen})", file=out)
+    if ram is not None:
+        print(f"Installed RAM: {ram} bytes", file=out)
+    for note in compatibility["assumptions"] + compatibility["limitations"]:
+        print(f"  {note}", file=out)
     return 0
 
 
@@ -1826,6 +1861,61 @@ def run_download(
     return _present_acquisition_outcome(
         outcome, out=out, err=err, repository=resolved_repository
     )
+
+
+def download_pinned_command(
+    repository: str, filename: str, revision: str, *, model_store=None,
+    as_json: bool = False,
+) -> int:
+    from .acquisition_resolution import AcquisitionBindingError
+    from .identity_admission import IdentityAdmissionError
+
+    revision = revision.lower()
+    payload = {
+        "provider": "huggingface",
+        "repository": repository,
+        "filename": filename,
+        "revision": revision,
+    }
+    try:
+        outcome = acquire_selected(
+            _compose_acquisition(model_store=model_store),
+            ArtifactSelection(repository, filename, revision),
+        )
+    except (AcquisitionError, ValueError, IdentityAdmissionError, AcquisitionBindingError) as error:
+        if as_json:
+            return _emit_json_envelope(
+                "download", 1, payload, error=json_output.error("acquisition_failed", str(error))
+            )
+        print(f"Download error: {error}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        payload.update(
+            status=outcome.status.value,
+            model_id=outcome.model_id,
+            artifact_id=outcome.artifact_id,
+            content_id=outcome.content_id,
+            **({"package_content_id": outcome.package_content_id} if outcome.package_content_id else {}),
+            size_bytes=outcome.size_bytes,
+            manifest_path=outcome.manifest_path,
+            bytes_downloaded=outcome.bytes_downloaded,
+            source_checksum=(
+                "verified" if outcome.verified else "unknown" if outcome.succeeded else "unverified"
+            ),
+        )
+        error = None if outcome.succeeded else json_output.error(
+            outcome.failure_status or "acquisition_failed",
+            outcome.message or "; ".join(outcome.reasons) or "Acquisition failed",
+        )
+        return _emit_json_envelope("download", 0 if outcome.succeeded else 1, payload, error=error)
+
+    code = _present_acquisition_outcome(outcome, out=sys.stdout, err=sys.stderr, repository=repository)
+    if outcome.succeeded:
+        print(f"Revision: {revision}")
+        print(f"Content ID: {outcome.content_id}")
+        print(f"Source SHA-256: {'verified' if outcome.verified else 'unknown (no declaration)'}")
+    return code
 
 
 def _compose_acquisition(
@@ -2893,6 +2983,24 @@ def validate_command(
         return 1
 
     artifact = resolved.artifact
+    if artifact.gguf_parts:
+        manifest = store.inspect_manifest(store.artifact_directory(artifact) / "manifest.json", verify=True)
+        passed = manifest.state is ArtifactState.VERIFIED
+        status = 0 if passed else 1
+        if as_json:
+            payload = _json_validation_payload(
+                artifact=artifact, safety=CheckStatus.PASSED if passed else CheckStatus.UNKNOWN,
+                size=CheckStatus.PASSED if passed else CheckStatus.UNKNOWN,
+                integrity=CheckStatus.PASSED if passed else CheckStatus.FAILED,
+                state=manifest.state, problem=manifest.message,
+            )
+            payload["package_content_id"] = artifact.package_content_id
+            return _emit_json_envelope("validate", status, payload, out=out)
+        print(
+            "GGUF split integrity: verified" if passed else f"GGUF split integrity failed: {manifest.message}",
+            file=out,
+        )
+        return status
 
     # `ArtifactState` is context only, never the validation verdict. It is
     # derived fresh and is not persisted, per B9.41.
@@ -3254,6 +3362,7 @@ def serve_command(
     llama_server_sha256: str | None = None,
     observed_content_id: str | None = None,
     observed_vulkan: list[str] | None = None,
+    observed_vulkan_chat: bool = False,
     observed_chat_generation_timeout_seconds: int | None = None,
     observed_chat_max_message_bytes: int | None = None,
     observed_chat_max_generation_tokens: int | None = None,
@@ -3315,7 +3424,7 @@ def serve_command(
         print("--openai-default-max-tokens requires --openai-compatible", file=sys.stderr)
         return 2
     if (
-        not openai_compatible and type(observed_chat_reasoning_mode) is str and observed_chat_reasoning_mode == "model_default"
+        not observed_vulkan_chat and not openai_compatible and type(observed_chat_reasoning_mode) is str and observed_chat_reasoning_mode == "model_default"
         and all(value is None for value in (
             llama_server, llama_server_sha256, observed_content_id, observed_vulkan,
             observed_chat_generation_timeout_seconds, observed_chat_max_message_bytes,
@@ -3325,12 +3434,31 @@ def serve_command(
     ):
         return serve(host=host, port=port, model_store=model_store)
 
-    if not llama_server or not llama_server_sha256 or not observed_content_id:
+    if observed_vulkan_chat:
+        if (
+            observed_content_id is not None or not observed_vulkan or len(observed_vulkan) != 4
+            or openai_compatible or observed_chat_reasoning_mode != "model_default"
+            or observed_chat_max_generation_tokens is not None
+            or observed_chat_operation_timeout_seconds is not None
+        ):
+            print("--observed-vulkan-chat requires --observed-vulkan and excludes pinned content and pilot modes", file=sys.stderr)
+            return 2
+    elif not observed_content_id:
         print("serve requires --llama-server, --llama-server-sha256 and --observed-content-id together", file=sys.stderr)
         return 2
-    if not all(re.fullmatch(r"[0-9a-fA-F]{64}", digest)
-               for digest in (llama_server_sha256, observed_content_id)):
-        print("serve requires SHA-256 hex digests for --llama-server-sha256 and --observed-content-id", file=sys.stderr)
+    if not llama_server or not llama_server_sha256:
+        message = ("serve requires --llama-server and --llama-server-sha256 for --observed-vulkan-chat"
+                   if observed_vulkan_chat else
+                   "serve requires --llama-server, --llama-server-sha256 and --observed-content-id together")
+        print(message, file=sys.stderr)
+        return 2
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", llama_server_sha256) or (
+        observed_content_id is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", observed_content_id)
+    ):
+        message = ("serve requires a SHA-256 hex digest for --llama-server-sha256"
+                   if observed_vulkan_chat else
+                   "serve requires SHA-256 hex digests for --llama-server-sha256 and --observed-content-id")
+        print(message, file=sys.stderr)
         return 2
     try:
         if openai_compatible:
@@ -3388,7 +3516,9 @@ def serve_command(
             protected = ProtectedGGUF(Path(registration_path), registration_digest)
         return serve(
             host=host, port=port, model_store=model_store,
-            server_load_observer=observer, observed_content_id=observed_content_id.lower(),
+            server_load_observer=observer,
+            observed_content_id=observed_content_id.lower() if observed_content_id is not None else None,
+            **({"observed_vulkan_chat": True} if observed_vulkan_chat else {}),
             observed_chat_max_message_bytes=message_limit,
             **({"pilot_policy": pilot} if pilot is not None else {}),
             **({"openai_compatible": True, "openai_key": openai_key} if openai_compatible else {}),
@@ -3650,6 +3780,8 @@ def main() -> int:
     parser.add_argument("--llama-server", help="absolute path to the observed llama-server executable for serve")
     parser.add_argument("--llama-server-sha256", help="expected SHA-256 of --llama-server")
     parser.add_argument("--observed-content-id", help="GGUF SHA-256 eligible for observed execution in serve")
+    parser.add_argument("--observed-vulkan-chat", action="store_true", default=None,
+                        help="allow observed Vulkan chat for a GGUF selected by registered IDs per request")
     parser.add_argument("--openai-compatible", action="store_true", default=None,
                         help="serve the experimental loopback Chat Completions adapter")
     parser.add_argument(
@@ -3813,7 +3945,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--revision",
-        help="declared revision for admitted describe",
+        help="immutable commit SHA for pinned download, or declared revision for admitted describe",
     )
     parser.add_argument(
         "--claim",
@@ -3899,11 +4031,11 @@ def main() -> int:
         "runtime": (),
         "source": (),
         "search": ("limit", "cursor"),
-        "inspect": (),
+        "inspect": ("filename",),
         "plan": (),
         "compatibility": ("quantization", "filename", "backend"),
         "validate": ("quantization", "filename"),
-        "download": ("quantization", "filename"),
+        "download": ("quantization", "filename", "revision"),
         "import": ("label",),
         "import-openvino": ("precision", "revision"),
         "run": ("prompt", "quantization", "filename"),
@@ -3959,7 +4091,7 @@ def main() -> int:
         "import-openvino",
     )
     for flag in ("prompt", "quantization", "filename", "label", "limit", "cursor",
-                 "backend", "precision", "timeout"):
+                 "backend", "precision", "timeout", "revision"):
         if getattr(args, flag) is not None and flag not in supported_flags[args.command]:
             parser.error(f"--{flag} is not valid for command '{args.command}'")
     if args.command == "execute":
@@ -3969,7 +4101,7 @@ def main() -> int:
         except ValueError as error:
             parser.error(str(error))
     for flag in (
-        "host", "port", "llama_server", "llama_server_sha256", "observed_content_id",
+        "host", "port", "llama_server", "llama_server_sha256", "observed_content_id", "observed_vulkan_chat",
         "observed_chat_generation_timeout_seconds", "observed_chat_max_message_bytes",
         "observed_chat_max_generation_tokens", "observed_chat_operation_timeout_seconds",
         "observed_chat_reasoning_mode", "openai_compatible", "openai_resident", "openai_tools",
@@ -4007,7 +4139,6 @@ def main() -> int:
         "params_b",
         "context",
         "model_format",
-        "revision",
         "claim",
         "value",
         "decision",
@@ -4019,8 +4150,14 @@ def main() -> int:
     # B9.76.3: --json exists only for the four MUST commands of the first
     # JSON surface. Everything else keeps argparse's behaviour: stderr + exit
     # 2, never JSON.
-    if args.json and args.command not in _JSON_COMMANDS:
+    pinned_download = args.command == "download" and args.revision is not None
+    if args.json and args.command not in _JSON_COMMANDS and not pinned_download:
         parser.error(f"--json is not valid for command '{args.command}'")
+    if pinned_download:
+        if not args.provider or "/" not in args.provider or not args.filename or args.quantization:
+            parser.error("pinned download requires <owner/name> --filename FILE --revision SHA")
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", args.revision):
+            parser.error("--revision requires a 40-character commit SHA for download")
     # Forwarded only when set, so the human-mode dispatch calls keep exactly
     # the signature they had before the JSON surface existed.
     json_kwargs = {"as_json": True} if args.json else {}
@@ -4087,6 +4224,8 @@ def main() -> int:
     elif args.command == "inspect":
         if args.repository is not None:
             parser.error("inspect accepts exactly one repository")
+        if args.filename is not None:
+            return inspect_command(args.provider, filename=args.filename, as_json=args.json)
         return inspect_command(
             args.provider,
             **json_kwargs,
@@ -4128,6 +4267,10 @@ def main() -> int:
     elif args.command == "download":
         if args.repository is not None:
             parser.error("download accepts exactly one model-id")
+        if pinned_download:
+            return download_pinned_command(
+                args.provider, args.filename, args.revision, model_store=model_store, as_json=args.json
+            )
         return run_download(
             args.provider,
             quantization=args.quantization,
@@ -4203,6 +4346,7 @@ def main() -> int:
             llama_server=args.llama_server, llama_server_sha256=args.llama_server_sha256,
             observed_content_id=args.observed_content_id,
             observed_vulkan=args.observed_vulkan,
+            **({"observed_vulkan_chat": True} if args.observed_vulkan_chat else {}),
             observed_chat_generation_timeout_seconds=observed_timeout,
             observed_chat_max_message_bytes=observed_message_limit,
             observed_chat_max_generation_tokens=args.observed_chat_max_generation_tokens,

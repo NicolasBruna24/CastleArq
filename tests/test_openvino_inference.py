@@ -517,3 +517,15 @@ class TestOpenVINOInferencePreparationIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_point_gpu_identity_requires_a_unique_computing_drm_device():
+    from castlearq.openvino_inference import _observed_gpu
+
+    first = ("0000:03:00.0", "100", "drm-cycles-ccs")
+    second = ("0000:05:00.0", "101", "drm-cycles-ccs")
+    untracked = ("0000:06:00.0", "102", "drm-cycles-ccs")
+    before = {first: 8, second: 11}
+    assert _observed_gpu(before, {first: 9, second: 11}) == "GPU (PCI 0000:03:00.0)"
+    assert _observed_gpu(before, {first: 9, second: 12}) == "unverified"
+    assert _observed_gpu(before, {first: 8, untracked: 99}) == "unverified"

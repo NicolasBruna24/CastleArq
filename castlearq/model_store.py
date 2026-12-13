@@ -25,19 +25,21 @@ This module intentionally does not perform network access or model downloads.
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import json
 import os
 import re
 import stat
 import errno
-from dataclasses import dataclass, replace
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ._verity import ProtectedGGUF
 from .compatibility import default_config_path
 from .gguf_reader import GGUFReadError, read_architecture_evidence
-from .models import ArtifactSpec, ArtifactState
+from .models import ArtifactSpec, ArtifactState, GGUFPart, MAX_GGUF_SPLIT_FILES
 
 
 class ModelStoreError(Exception):
@@ -422,6 +424,67 @@ class ModelStore:
         """
         return self._artifact_directory(artifact)
 
+    def staging_directory(self, key: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise UnsafePathError("Invalid acquisition staging key")
+        path = self.root / ".acquisition" / "sets" / key
+        self._reject_symlink_components(path)
+        return path
+
+    @contextmanager
+    def open_staging(self, key: str, *, create: bool = True):
+        """Open a private directory below the library's manifest scan depth."""
+        self.staging_directory(key)
+        with ExitStack() as stack:
+            fd = self._open_root(create=create)
+            stack.callback(os.close, fd)
+            for name in (".acquisition", "sets"):
+                fd = self._open_directory(fd, name, create=create)
+                stack.callback(os.close, fd)
+            stage = self._open_directory(fd, key, create=create)
+            stack.callback(os.close, stage)
+            yield fd, stage
+
+    @contextmanager
+    def lock_staging(self, key: str):
+        with self.open_staging(key) as (parent, stage):
+            fcntl.flock(stage, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(stage), os.stat(key, dir_fd=parent, follow_symlinks=False)):
+                raise UnsafePathError("Acquisition staging directory changed")
+            yield parent, stage
+
+    def publish_staged(self, key: str, staging: tuple[int, int], artifact: ArtifactSpec) -> Path:
+        """Publish the complete directory and manifest as one library entry."""
+        parent, stage = staging
+        root = self._open_root(create=True)
+        try:
+            model = self._open_directory(root, self._safe_model_id(artifact.model_id), create=True)
+            try:
+                try:
+                    os.stat(artifact.artifact_id, dir_fd=model, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError("Managed acquisition destination already exists")
+                # A killed writer may leave only its own manifest temporary file.
+                try:
+                    pending = os.stat("manifest.json.part", dir_fd=stage, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not stat.S_ISREG(pending.st_mode):
+                        raise UnsafePathError("Unsafe staging manifest")
+                    os.unlink("manifest.json.part", dir_fd=stage)
+                manifest = self._write_manifest(artifact, stage)
+                os.rename(key, artifact.artifact_id, src_dir_fd=parent, dst_dir_fd=model)
+                os.fsync(model)
+                os.fsync(parent)
+                return manifest
+            finally:
+                os.close(model)
+        finally:
+            os.close(root)
+
     def _write_manifest(self, artifact: ArtifactSpec, directory_fd: int) -> Path:
         manifest_path = self._artifact_directory(artifact) / "manifest.json"
         for name in ("manifest.json", "manifest.json.part"):
@@ -450,10 +513,6 @@ class ModelStore:
             # B9.41 still applies: `state` and `verified` remain derived and
             # are never persisted here.
             "revision": artifact.revision,
-            # B9.67: content identity for imported artifacts. Absent (``None``)
-            # for every catalog/downloaded artifact, whose ``artifact_id``
-            # remains provenance-derived, so existing manifests keep their
-            # existing identity and no store has to be migrated.
             "content_id": artifact.content_id,
             # B126: optional related (auxiliary) files belonging to the same
             # artifact. Persisted so bundles round-trip. Empty tuple when absent.
@@ -467,6 +526,10 @@ class ModelStore:
             # physical name is kept to avoid an extra migration.
             "downloaded_at": datetime.now(timezone.utc).isoformat(),
         }
+        if artifact.provenance_addressed:
+            payload["provenance_addressed"] = True
+        if artifact.gguf_parts:
+            payload["gguf_parts"] = [asdict(part) for part in artifact.gguf_parts]
         temporary_name = "manifest.json.part"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         fd = os.open(temporary_name, flags, 0o600, dir_fd=directory_fd)
@@ -485,7 +548,7 @@ class ModelStore:
         os.fsync(directory_fd)
         return manifest_path
 
-    def inspect_manifest(self, manifest_path: Path, *, verify: bool = True) -> StoredArtifact:
+    def inspect_manifest(self, manifest_path: Path, *, verify: bool = True, checkpoint=None) -> StoredArtifact:
         try:
             safe_manifest = self._safe_existing_path(manifest_path)
             self._reject_symlink_components(safe_manifest)
@@ -518,6 +581,36 @@ class ModelStore:
             ):
                 return StoredArtifact(
                     artifact, ArtifactState.FAILED, safe_manifest, "GGUF format and backend disagree"
+                )
+            if artifact.is_split_gguf:
+                if self.protected_gguf is not None:
+                    return StoredArtifact(
+                        artifact, ArtifactState.FAILED, safe_manifest, "Protected GGUF requires a single file"
+                    )
+                if not artifact.gguf_parts:
+                    return StoredArtifact(
+                        artifact, ArtifactState.FAILED, safe_manifest, "GGUF split manifest is incomplete"
+                    )
+                for part in artifact.gguf_parts:
+                    if checkpoint is not None:
+                        checkpoint()
+                    part_path = self._safe_existing_path(safe_manifest.parent / part.filename)
+                    try:
+                        info = part_path.lstat()
+                    except FileNotFoundError:
+                        return StoredArtifact(
+                            artifact, ArtifactState.NOT_DOWNLOADED, safe_manifest, "GGUF fragment is missing"
+                        )
+                    if not stat.S_ISREG(info.st_mode) or info.st_size != part.size_bytes:
+                        return StoredArtifact(
+                            artifact, ArtifactState.FAILED, safe_manifest, "Invalid GGUF fragment size or path"
+                        )
+                    if verify and not _matches_split_file(part_path, part, info, checkpoint):
+                        return StoredArtifact(
+                            artifact, ArtifactState.FAILED, safe_manifest, "GGUF fragment checksum differs"
+                        )
+                return StoredArtifact(
+                    artifact, ArtifactState.VERIFIED if verify else ArtifactState.DOWNLOADED, safe_manifest
                 )
             if verify and self.protected_gguf is not None:
                 if self._artifact_directory(artifact).absolute() / artifact.filename != file_path:
@@ -586,7 +679,9 @@ class ModelStore:
                                 f"content_id {artifact.content_id} does not match package identity {package_id}"
                             )
                     if "sha256" in identifiers_present:
-                        digest_lower = _sha256(file_path).lower()
+                        digest_lower = (
+                            _sha256(file_path, checkpoint=checkpoint) if checkpoint else _sha256(file_path)
+                        ).lower()
                         sha256_ok = digest_lower == artifact.sha256.lower()
                         if not sha256_ok:
                             verification_messages.append(
@@ -595,7 +690,9 @@ class ModelStore:
                 else:
                     # GGUF and other single-file artifacts retain their
                     # existing contract: both identifiers refer to file bytes.
-                    digest_lower = _sha256(file_path).lower()
+                    digest_lower = (
+                        _sha256(file_path, checkpoint=checkpoint) if checkpoint else _sha256(file_path)
+                    ).lower()
                     if "content_id" in identifiers_present:
                         content_id_ok = digest_lower == artifact.content_id.lower()
                     if "sha256" in identifiers_present:
@@ -845,6 +942,12 @@ def _artifact_from_payload(payload: dict[str, object]) -> ArtifactSpec:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", v):
             raise ValueError("Invalid manifest field: files_sha256")
     file_checksums = dict(checksums_value)
+    provenance_addressed = payload.get("provenance_addressed", False)
+    if type(provenance_addressed) is not bool:
+        raise ValueError("Invalid manifest field: provenance_addressed")
+    parts = payload.get("gguf_parts", [])
+    if not isinstance(parts, list) or len(parts) > MAX_GGUF_SPLIT_FILES:
+        raise ValueError("Invalid GGUF split manifest")
     return ArtifactSpec(
         model_id=str(payload["model_id"]),
         source=_optional_str(payload, "source"),
@@ -861,12 +964,37 @@ def _artifact_from_payload(payload: dict[str, object]) -> ArtifactSpec:
         revision=revision,
         files=files_tuple,
         file_checksums=file_checksums,
+        provenance_addressed=provenance_addressed,
+        gguf_parts=tuple(GGUFPart(**part) for part in parts),
     )
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, *, checkpoint=None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            if checkpoint is not None:
+                checkpoint()
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _matches_split_file(path: Path, part: GGUFPart, before: os.stat_result, checkpoint) -> bool:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        initial = os.fstat(stream.fileno())
+        if not os.path.samestat(before, initial) or not stat.S_ISREG(initial.st_mode):
+            return False
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            if checkpoint is not None:
+                checkpoint()
+            digest.update(chunk)
+        updated = os.fstat(stream.fileno())
+        return (
+            initial.st_size == updated.st_size == part.size_bytes
+            and initial.st_ctime_ns == updated.st_ctime_ns
+            and initial.st_mtime_ns == updated.st_mtime_ns
+            and os.path.samestat(updated, path.lstat())
+            and digest.hexdigest() == part.content_id
+        )

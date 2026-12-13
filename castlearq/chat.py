@@ -105,6 +105,7 @@ class ChatTurn:
     chunks: tuple[str, ...] = ()
     metrics: RuntimeMetrics | None = None
     context_compaction: ContextCompaction | None = None
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,14 @@ class OpenVINOChatTurnCancelled(ChatTurnInterrupted):
     """The runtime acknowledged cancellation; the confirmed history is intact."""
 
 
+class ChatResponseMissingError(ChatSessionError):
+    """A completed runtime response contained no publishable assistant text."""
+
+    def __init__(self, *, output_limit: bool) -> None:
+        super().__init__("Generation ended without visible assistant text")
+        self.output_limit = output_limit
+
+
 class ChatTokenLimitError(ChatSessionConfigError):
     """The requested generation budget exceeds the session's contract."""
 
@@ -233,6 +242,8 @@ class ObservedLlamaServerChatSession(ChatSession):
         quarantine: Callable[[], None] | None = None,
         client_managed: bool = False,
         sanitize: Callable[[Callable[[], None], float], None] | None = None,
+        default_max_tokens: int = OBSERVED_CHAT_DEFAULT_TOKENS,
+        require_visible_text: bool = False,
     ) -> None:
         self._generation_timeout_seconds = validate_observed_chat_generation_timeout(
             generation_timeout_seconds,
@@ -244,6 +255,8 @@ class ObservedLlamaServerChatSession(ChatSession):
         self.context_tokens = context_tokens
         self.context_size = context_size
         self.max_generation_tokens = observed_chat_max_tokens(context_tokens)
+        self.max_tokens = default_max_tokens
+        self._require_visible_text = require_visible_text
         if pilot_policy is not None and (
             context_size != pilot_policy.context_size or context_tokens != context_size or quarantine is None
             or (pilot_policy.resident_context_size is not None and not client_managed)
@@ -362,6 +375,21 @@ class ObservedLlamaServerChatSession(ChatSession):
             messages = observed_chat_messages(self.turns) + ({"role": "user", "content": prompt},)
             payload = receipt.complete_chat_on_observed_server(messages, limit, self._generation_timeout_seconds)
             output, count = observed_chat_output(payload)
+            choice = _observed_chat_choice(payload)
+            finish = choice.get("finish_reason")
+            if self._require_visible_text and isinstance(choice.get("message"), dict) and (
+                count is None or (type(count) is int and 0 <= count <= limit)
+            ):
+                if isinstance(output, str):
+                    # Unclosed reasoning after <think> is provisional text.
+                    visible = re.sub(r"<think>.*?(?:</think>|$)", "", output, flags=re.DOTALL).strip()
+                else:
+                    visible = ""
+                if not visible and (isinstance(output, str) or (output is None and finish in ("stop", "length"))):
+                    _record_observed_output(payload, "", count, limit, use_chat=True, accepted=False)
+                    raise ChatResponseMissingError(output_limit=finish == "length")
+                if isinstance(output, str) and "<think>" in output:
+                    output = visible
             if not isinstance(output, str) or not output.strip() or (type(count) is int and count > limit):
                 _record_observed_output(payload, output, count, limit, use_chat=True, accepted=False)
                 raise RuntimeObservationError("Observed llama-server returned an invalid chat response")
@@ -373,7 +401,10 @@ class ObservedLlamaServerChatSession(ChatSession):
                     generation_tokens_per_second=rate,
                     source=RuntimeMetricSource.LLAMA_SERVER_JSON,
                 )
-            turn = ChatTurn(prompt, output, metrics=metrics)
+            turn = ChatTurn(
+                prompt, output, metrics=metrics,
+                finish_reason=finish if self._require_visible_text and finish in ("stop", "length") else None,
+            )
             extended = self._generation_timeout_seconds > OBSERVED_CHAT_GENERATION_TIMEOUT_SECONDS
             with self._lock:
                 committed = self.state is ChatSessionState.GENERATING
@@ -391,6 +422,10 @@ class ObservedLlamaServerChatSession(ChatSession):
                 if isinstance(error, RuntimeContextLimitError):
                     self.state = ChatSessionState.READY
                     raise ChatContextLimitError(str(error)) from error
+                if isinstance(error, ChatResponseMissingError):
+                    # The next ordinary request reconstructs messages from confirmed turns.
+                    self.state = ChatSessionState.READY
+                    raise
                 self.state = ChatSessionState.FAILED
             if authorizing:
                 if not isinstance(error, (AdmissionDeniedError, ExecuteAdmissionDeniedError)):

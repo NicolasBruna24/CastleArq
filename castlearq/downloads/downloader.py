@@ -24,16 +24,20 @@ from __future__ import annotations
 import os
 import re
 import stat
+import fcntl
 import hashlib
 import hmac
 from dataclasses import dataclass
 from enum import Enum
+from contextlib import ExitStack
 from pathlib import Path
 from typing import BinaryIO, Callable, Mapping
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from ..model_store import ModelStore, UnsafePathError
+from ..sources.huggingface_transport import open_huggingface
+from .control import AcquisitionCancelled, AcquisitionControl
 from .planner import DownloadPlan, DownloadPlanStatus, _validate_url
 
 
@@ -61,6 +65,8 @@ class DownloadResult:
     destination: Path | None
     bytes_downloaded: int
     error: str | None = None
+    content_id: str | None = None
+    reused_bytes: int = 0
 
 
 ResponseOpener = Callable[..., BinaryIO]
@@ -72,10 +78,7 @@ def _open_url(
     request_headers = {"User-Agent": "CastleArq"}
     if headers:
         request_headers.update(headers)
-    return urlopen(
-        Request(url, headers=request_headers),
-        timeout=timeout,
-    )
+    return open_huggingface(Request(url, headers=request_headers), timeout, download=True)
 
 
 class Downloader:
@@ -123,10 +126,13 @@ class Downloader:
                 artifact.filename,
                 artifact.revision,
             )
-            expected = self._destination(artifact)
+            expected = self._destination(artifact, plan.staging_key)
             if expected != plan.destination:
                 raise UnsafePathError("Download plan destination does not match ModelStore")
-            return self._download_to_destination(artifact, expected)
+            return self._download_to_destination(
+                artifact, expected, capture_content_id=plan.capture_content_id,
+                staging_key=plan.staging_key, control=plan.control,
+            )
         except UnsafePathError:
             raise
         except ValueError as error:
@@ -134,28 +140,42 @@ class Downloader:
                 False, DownloadResultStatus.PLAN_REJECTED, plan.destination, 0, str(error)
             )
 
-    def _destination(self, artifact) -> Path:
-        directory = self.model_store._artifact_directory(artifact)
+    def _destination(self, artifact, staging_key: str | None = None) -> Path:
+        directory = (
+            self.model_store.staging_directory(staging_key) if staging_key
+            else self.model_store._artifact_directory(artifact)
+        )
         filename = self.model_store._safe_filename(artifact.filename)
         destination = directory / filename
         self.model_store._reject_symlink_components(destination)
         return destination
 
-    def _download_to_destination(self, artifact, destination: Path) -> DownloadResult:
+    def _download_to_destination(
+        self, artifact, destination: Path, *, capture_content_id: bool,
+        staging_key: str | None = None, control: AcquisitionControl | None = None,
+    ) -> DownloadResult:
         part_name = f"{destination.name}.part"
-        root_fd = self.model_store._open_root(create=True)
-        model_fd = None
+        stack = ExitStack()
         artifact_fd = None
         part_fd = None
         created_part = False
         bytes_downloaded = 0
         try:
-            model_fd = self.model_store._open_directory(
-                root_fd, self.model_store._safe_model_id(artifact.model_id), create=True
-            )
-            artifact_fd = self.model_store._open_directory(
-                model_fd, artifact.artifact_id, create=True
-            )
+            if staging_key:
+                _, artifact_fd = stack.enter_context(self.model_store.open_staging(staging_key))
+            else:
+                root_fd = self.model_store._open_root(create=True)
+                stack.callback(os.close, root_fd)
+                model_fd = self.model_store._open_directory(
+                    root_fd, self.model_store._safe_model_id(artifact.model_id), create=True
+                )
+                stack.callback(os.close, model_fd)
+                artifact_fd = self.model_store._open_directory(
+                    model_fd, artifact.artifact_id, create=True
+                )
+                stack.callback(os.close, artifact_fd)
+            if control:
+                control.checkpoint()
             self.model_store._reject_symlink_components(destination)
             part_exists = False
             for name in (destination.name, part_name):
@@ -165,7 +185,16 @@ class Downloader:
                     continue
                 if stat.S_ISLNK(mode):
                     raise UnsafePathError(f"Symlink is not allowed: {name}")
+                if not stat.S_ISREG(mode):
+                    raise UnsafePathError("Acquisition file is not regular")
                 if name == destination.name:
+                    if control:
+                        if artifact.sha256 is not None:
+                            return self._reuse_stage(artifact, destination, part_name, artifact_fd, control)
+                        # A completed staging file without an upstream digest
+                        # cannot be re-associated after a restart.
+                        os.unlink(destination.name, dir_fd=artifact_fd)
+                        continue
                     return DownloadResult(
                         False,
                         DownloadResultStatus.ALREADY_EXISTS,
@@ -182,35 +211,62 @@ class Downloader:
                     os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW,
                     dir_fd=artifact_fd,
                 )
-                partial_size = os.fstat(part_fd).st_size
-                if expected_size is not None and partial_size > expected_size:
-                    return self._failure(
-                        DownloadResultStatus.PARTIAL_TOO_LARGE,
-                        destination,
-                        partial_size,
-                        "Partial file is larger than expected artifact",
-                    )
-                if (
-                    expected_size is not None
-                    and partial_size == expected_size
-                    and artifact.sha256 is None
-                ):
-                    return self._failure(
-                        DownloadResultStatus.PARTIAL_COMPLETE_UNVERIFIED,
-                        destination,
-                        partial_size,
-                        "Partial file has expected size but is not verified",
-                    )
-                offset = partial_size
             else:
                 part_fd = os.open(
                     part_name,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
                     dir_fd=artifact_fd,
+                    mode=0o600,
                 )
                 created_part = True
+            try:
+                fcntl.flock(part_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                created_part = False
+                return self._failure(
+                    DownloadResultStatus.PARTIAL_EXISTS,
+                    destination,
+                    0,
+                    "Another download holds this partial file",
+                )
+            part_info = os.fstat(part_fd)
+            current_part = os.stat(part_name, dir_fd=artifact_fd, follow_symlinks=False)
+            if not os.path.samestat(part_info, current_part):
+                created_part = False
+                return self._failure(
+                    DownloadResultStatus.PARTIAL_EXISTS,
+                    destination,
+                    0,
+                    "Partial file changed before download",
+                )
+            offset = part_info.st_size
+            if control and part_exists and (not offset or artifact.sha256 is None):
+                os.ftruncate(part_fd, 0)
                 offset = 0
+                part_exists = False
+                created_part = True
+            if part_exists:
+                if expected_size is not None and offset > expected_size:
+                    return self._failure(
+                        DownloadResultStatus.PARTIAL_TOO_LARGE,
+                        destination,
+                        offset,
+                        "Partial file is larger than expected artifact",
+                    )
+                if artifact.sha256 is None and (capture_content_id or offset == expected_size):
+                    reason = (
+                        "Cannot resume a pinned download without a declared SHA-256"
+                        if capture_content_id
+                        else "Partial file has expected size but is not verified"
+                    )
+                    return self._failure(
+                        DownloadResultStatus.PARTIAL_COMPLETE_UNVERIFIED,
+                        destination,
+                        offset,
+                        reason,
+                    )
+            if control:
+                control.transfer(artifact.filename, reused=offset)
             bytes_downloaded = offset
             observed_size = expected_size
             response = None
@@ -221,7 +277,9 @@ class Downloader:
                     and offset == expected_size
                 ):
                     headers = {"Range": f"bytes={offset}-"} if part_exists else {}
-                    response = self._open_response(artifact.download_url or "", headers)
+                    response = self._open_response(
+                        artifact.download_url or "", headers, timeout=min(self.timeout, 5) if control else None
+                    )
                     response_status = _response_status(response)
                 else:
                     response_status = None
@@ -275,10 +333,25 @@ class Downloader:
                     if observed_size is None:
                         observed_size = range_total
                 if response is not None:
+                    read = getattr(response, "read1", response.read) if control else response.read
                     while True:
-                        chunk = response.read(self.chunk_size)
+                        if control:
+                            control.checkpoint()
+                        chunk = read(self.chunk_size)
+                        if control:
+                            control.checkpoint()
                         if not chunk:
                             break
+                        if (
+                            capture_content_id and observed_size is not None
+                            and bytes_downloaded + len(chunk) > observed_size
+                        ):
+                            return self._failure(
+                                DownloadResultStatus.SIZE_MISMATCH,
+                                destination,
+                                bytes_downloaded,
+                                "Download exceeds the declared artifact size",
+                            )
                         view = memoryview(chunk)
                         while view:
                             written = os.write(part_fd, view)
@@ -286,8 +359,12 @@ class Downloader:
                                 raise OSError("Unable to write download chunk")
                             view = view[written:]
                         bytes_downloaded += len(chunk)
+                        if control:
+                            control.received(len(chunk))
                 os.fsync(part_fd)
             except HTTPError as error:
+                if control:
+                    control.checkpoint()
                 if part_exists and error.code == 416:
                     return self._failure(
                         DownloadResultStatus.RANGE_NOT_SATISFIABLE,
@@ -302,6 +379,11 @@ class Downloader:
                     f"HTTP {error.code}",
                 )
             except (URLError, TimeoutError, OSError) as error:
+                if control:
+                    control.checkpoint()
+                    if control and artifact.sha256 is not None and bytes_downloaded:
+                        os.fsync(part_fd)
+                        created_part = False
                 return self._failure(
                     DownloadResultStatus.NETWORK_ERROR,
                     destination,
@@ -319,9 +401,15 @@ class Downloader:
                     bytes_downloaded,
                     "Downloaded size differs from artifact metadata",
                 )
-            if artifact.sha256 is not None:
+            actual_sha256 = None
+            if control:
+                control.verifying()
+            if artifact.sha256 is not None or capture_content_id:
                 try:
-                    actual_sha256 = self._sha256_partial(part_name, artifact_fd)
+                    actual_sha256 = (
+                        self._sha256_partial(part_name, artifact_fd, checkpoint=control.checkpoint)
+                        if control else self._sha256_partial(part_name, artifact_fd)
+                    )
                 except OSError as error:
                     created_part = False
                     return self._failure(
@@ -330,7 +418,11 @@ class Downloader:
                         bytes_downloaded,
                         str(error),
                     )
-                if not hmac.compare_digest(actual_sha256, artifact.sha256.lower()):
+                if artifact.sha256 is not None and not hmac.compare_digest(
+                    actual_sha256, artifact.sha256.lower()
+                ):
+                    if control:
+                        os.unlink(part_name, dir_fd=artifact_fd)
                     created_part = False
                     return self._failure(
                         DownloadResultStatus.CHECKSUM_MISMATCH,
@@ -338,8 +430,8 @@ class Downloader:
                         bytes_downloaded,
                         "Downloaded artifact checksum does not match metadata",
                     )
-            os.close(part_fd)
-            part_fd = None
+            if control:
+                control.checkpoint()
             try:
                 os.link(
                     part_name,
@@ -357,7 +449,16 @@ class Downloader:
             os.unlink(part_name, dir_fd=artifact_fd)
             os.fsync(artifact_fd)
             created_part = False
-            return DownloadResult(True, DownloadResultStatus.SUCCESS, destination, bytes_downloaded)
+            return DownloadResult(
+                True, DownloadResultStatus.SUCCESS, destination, bytes_downloaded,
+                content_id=actual_sha256 if capture_content_id else None,
+                reused_bytes=offset if control else 0,
+            )
+        except AcquisitionCancelled:
+            if part_fd is not None and artifact.sha256 is not None and os.fstat(part_fd).st_size:
+                os.fsync(part_fd)
+                created_part = False
+            raise
         except UnsafePathError:
             raise
         except FileExistsError as error:
@@ -375,26 +476,57 @@ class Downloader:
                 str(error),
             )
         finally:
-            if part_fd is not None:
-                os.close(part_fd)
             if created_part and artifact_fd is not None:
                 try:
                     os.unlink(part_name, dir_fd=artifact_fd)
                 except FileNotFoundError:
                     pass
-            for fd in (artifact_fd, model_fd, root_fd):
-                if fd is not None:
-                    os.close(fd)
+            try:
+                if part_fd is not None:
+                    os.close(part_fd)
+            finally:
+                stack.close()
 
-    def _sha256_partial(self, part_name: str, artifact_fd: int) -> str:
+    def _reuse_stage(
+        self, artifact, destination: Path, part_name: str, fd: int, control: AcquisitionControl,
+    ) -> DownloadResult:
+        info = os.stat(destination.name, dir_fd=fd, follow_symlinks=False)
+        if info.st_size != artifact.size_bytes:
+            return self._failure(
+                DownloadResultStatus.SIZE_MISMATCH, destination, 0, "Staged file has an unexpected size"
+            )
+        control.transfer(artifact.filename, reused=info.st_size)
+        control.verifying()
+        digest = self._sha256_partial(destination.name, fd, checkpoint=control.checkpoint)
+        if artifact.sha256 is not None and digest != artifact.sha256.lower():
+            return self._failure(
+                DownloadResultStatus.CHECKSUM_MISMATCH, destination, 0, "Staged file checksum differs"
+            )
+        try:
+            part = os.stat(part_name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not os.path.samestat(info, part):
+                raise UnsafePathError("Staging contains conflicting files")
+            os.unlink(part_name, dir_fd=fd)
+        return DownloadResult(
+            True, DownloadResultStatus.SUCCESS, destination, 0, content_id=digest, reused_bytes=info.st_size
+        )
+
+    def _sha256_partial(self, part_name: str, artifact_fd: int, *, checkpoint=None) -> str:
         read_fd = os.open(
             part_name,
-            os.O_RDONLY | os.O_NOFOLLOW,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
             dir_fd=artifact_fd,
         )
         try:
+            if not stat.S_ISREG(os.fstat(read_fd).st_mode):
+                raise UnsafePathError("Acquisition file is not regular")
             digest = hashlib.sha256()
             while True:
+                if checkpoint is not None:
+                    checkpoint()
                 chunk = os.read(read_fd, self.chunk_size)
                 if not chunk:
                     return digest.hexdigest()
@@ -402,15 +534,18 @@ class Downloader:
         finally:
             os.close(read_fd)
 
-    def _open_response(self, url: str, headers: Mapping[str, str]) -> BinaryIO:
+    def _open_response(
+        self, url: str, headers: Mapping[str, str], *, timeout: float | None = None,
+    ) -> BinaryIO:
+        timeout = self.timeout if timeout is None else timeout
         if headers:
             try:
-                return self.opener(url, self.timeout, headers)
+                return self.opener(url, timeout, headers)
             except TypeError:
                 raise TypeError(
                     "Injected opener must accept headers for resume requests"
                 )
-        return self.opener(url, self.timeout)
+        return self.opener(url, timeout)
 
     def _failure(
         self,

@@ -12,13 +12,12 @@ execution against that runtime.
 Core also manages local OpenVINO models. The project is independent and focuses
 on tested Intel hardware.
 
-> **Version note.** This source declares Core `0.9.0` and is being validated
+> **Version note.** This source declares Core `0.10.0` and is being validated
 > as a local candidate. Publication status is tracked separately. Identify it
-> by its source revisions, package versions and package hashes. The
-> [0.9.0 changelog](CHANGELOG.md#090) records the scope and known limitations.
+> by its source revisions, package versions and package hashes. See the
+> [release notes](RELEASE-NOTES.md) for accredited profiles and known limitations.
 
-The scope proposed here is independent Core. Desktop remains a private
-candidate pending its Qt stability blocker.
+Desktop follows a separate publication process.
 
 ## What problem does it solve?
 
@@ -89,18 +88,18 @@ wheel or sdist with its `SHA256SUMS`.
 sha256sum -c SHA256SUMS
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index ./castlearq-0.9.0-py3-none-any.whl
+python -m pip install --no-index ./castlearq-0.10.0-py3-none-any.whl
 python -m pip check
 castlearq --version
 ```
 
-For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.9.0.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the public scope.
+For an sdist, use a separate venv with the declared setuptools build backend. With its build requirements available locally, for example in an offline wheelhouse containing setuptools, install with `python -m pip install --no-index --find-links "$WHEELHOUSE" ./castlearq-0.10.0.tar.gz`. The installed command works outside the checkout. The base package includes neither runtimes nor models. Obtain llama.cpp or the OpenVINO SDK separately for your selected profile. The `dev` extra is for tests. The training prototype is outside the public scope.
 
 Use `castlearq store` to inspect the active ModelStore. To isolate an import and its executions, supply the same absolute `--model-store PATH` to each command. Without it, Core looks at the configured model directory, XDG storage and the documented legacy fallback. Verify that enough disk space is available for a managed copy of the model.
 
 ### Public runtime scope
 
-Observed GGUF CPU, observed GGUF Vulkan with the tested build and device, and OpenVINO CPU are the recommended profiles. OpenVINO GPU remains experimental outside supported public scope. GGUF context and destination offers depend on the selected artifact and runtime. All execution requests are subject to admission. See the [capability matrix](docs/runtime-compatibility.md).
+Observed GGUF CPU, observed GGUF Vulkan with the tested build and device, and OpenVINO CPU are the recommended profiles. OpenVINO GPU remains experimental. Physical accreditation covers Qwen3-4B INT4 on Intel Arc Pro B70 with OpenVINO 2026.4.1 and OpenVINO GenAI 2026.4.1.0. GGUF context and destination offers depend on the selected artifact and runtime. All execution requests are subject to admission. See the [capability matrix](docs/runtime-compatibility.md).
 
 Observed GGUF chat retains its Legacy defaults. Expanded messages are an
 independent opt-in. The verified pilot profile offers experimental prolonged
@@ -223,6 +222,25 @@ castlearq validate <MODEL_ID>
 castlearq compatibility <MODEL_ID>
 castlearq execute <MODEL_ID> "Reply with exactly: OK"
 ```
+
+For an exact selection from a public repository, inspect the specific
+single-file GGUF, then pass the commit SHA shown by the preview to download.
+
+```bash
+castlearq inspect someowner/somemodel-gguf --filename model-Q4_K_M.gguf --json
+castlearq download someowner/somemodel-gguf --filename model-Q4_K_M.gguf \
+  --revision "<40-character commit SHA from inspect>" --json
+```
+
+The preview includes the declared license, size and checksum and a CPU RAM
+screen for weights alone. Compatibility and execution admission still require
+local evidence. The pinned download reads the metadata and file at the
+selected commit, stores a SHA-256 of the local bytes as the content ID and
+reports source-checksum verification separately. Without a declared checksum,
+the source check is unknown and an existing partial file cannot be resumed
+by the pinned command. A verified entry with matching provenance can be reused.
+The executable description remains an explicit `admitted --op describe`
+step for a discovered model that needs one.
 
 `download <owner/name>` needs no manual catalog edit: the logical model id is
 resolved through CastleArq's admitted identity authority (curated identity
@@ -922,7 +940,7 @@ checkout is not required to use the installed package. Native OpenVINO
 tests require the applicable SDK, model and explicit
 `CASTLEARQ_OPENVINO_CPU_IT=1` or `CASTLEARQ_OPENVINO_GPU_IT=1`.
 
-GitHub Releases is the primary Core distribution channel for 0.9.0. The Core-only PyPI workflow requires successful Core CI and exact wheel and sdist byte matches for the tagged commit. A DEB requires a separately verified build. See [contribution and maintenance policy](CONTRIBUTING.md).
+GitHub Releases is the primary distribution channel for Core. Official 0.10.0 artifacts must come from CI for the authorized commit. The Core-only PyPI workflow requires successful Core CI and exact wheel and sdist byte matches for the tagged commit. A DEB requires a separately verified build. See [contribution and maintenance policy](CONTRIBUTING.md).
 
 **CastleArq is developed by [Nicolás Bruna](https://www.nicobrunaf.dev/projects/castlearq/).**
 

@@ -443,6 +443,11 @@ class ArtifactExecutionPreflight:
         self.inspector = ArtifactFilesystemInspector(model_store)
 
     def validate(self, artifact: ArtifactSpec) -> ExecutableArtifact:
+        if artifact.is_split_gguf:
+            raise ArtifactPreflightError(
+                PreflightErrorCode.INVALID_ARTIFACT,
+                "Split GGUF execution requires verified runtime evidence for the whole set",
+            )
         inspection = self.inspector.inspect(artifact)
 
         errors = {

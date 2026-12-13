@@ -8,7 +8,7 @@ Run `castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE"` for th
 | `GET /v1/models` | Logical model catalog |
 | `GET /v1/artifacts` | Managed inventory, physical IDs and available capabilities such as `chat_vulkan`, where applicable |
 | `POST /v1/run` | GGUF point inference. Requires `model_id` and `prompt`. Observed execution also requires explicit `backend`, matching `content_id` and positive integer `max_tokens` |
-| `POST /v1/openvino/infer` | OpenVINO point inference. Send `model_id`, `artifact_id`, `content_id`, `device: "CPU"`, `prompt` and optional `max_tokens` up to 2048 |
+| `POST /v1/openvino/infer` | OpenVINO point inference. Send `model_id`, `artifact_id`, `content_id`, `device: "CPU"` or `"GPU"`, `prompt` and optional `max_tokens` up to 2048 |
 | `POST /v1/chat/sessions` | Opens an admitted session and returns 201 with `session_id`, capabilities and applicable context limits |
 | `GET /v1/chat/sessions/{id}` | Reads session status and confirmed turn count where available |
 | `POST /v1/chat/sessions/{id}/turns` | Sends `prompt` and optional `max_tokens`. A fresh canonical UUID v4 in `operation_id` identifies a cancellable turn and is required in the experimental GGUF pilot. Success returns the response and confirmed turn count, with metrics when available |
@@ -17,6 +17,61 @@ Run `castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE"` for th
 | `DELETE /v1/chat/sessions/{id}` | Closes the session and releases its resources. Success returns 204, then lookup returns 404 |
 
 JSON requests require `Content-Type: application/json`. Use the selected artifact's IDs from inventory. Inventory capabilities, passive evaluation and health are informational. Core evaluates and applies admission as part of the execution or session request. A local artifact can have verified bytes and lack sufficient evidence about architecture, backend or runtime compatibility. No separate client-side admission token is required.
+
+## OpenVINO point inference evidence
+
+A 200 follows artifact resolution, a successful admission and one GenAI generation.
+On Linux with the Xe driver, `effective_device` identifies the GPU PCI address only
+when one device's render/compute counters increase for the same Core process and
+client during generation. Otherwise it is `unverified`. Optional
+`runtime_metrics` fields are SDK observations scoped to `point_inference`.
+
+## Observed Vulkan chat by registered artifact
+
+On Linux, an operator can authorize one local llama-server and Vulkan device
+for observed chat. Configure the executable hash, PCI address, ICD and Vulkan
+plugin hash once for the server. Requests cannot override that configuration.
+
+```bash
+castlearq serve --host 127.0.0.1 --port 8000 --model-store "$STORE" \
+  --llama-server "$RUNTIME_DIR/llama-server" --llama-server-sha256 "$SERVER_SHA" \
+  --observed-vulkan-chat --observed-vulkan "$DEVICE" "$PCI" "$ICD" "$PLUGIN_SHA"
+```
+
+This mode is separate from the content-pinned observed profile and the Direct,
+OpenAI and SSE pilots. It applies to the native chat session route. Ordinary
+CPU and point inference routes retain their existing rules.
+
+1. Read `GET /v1/artifacts`. A registered single GGUF can advertise
+   `gguf_chat` with `status: "evaluation_pending"`, runtime family and version,
+   `backend: "Vulkan"`, the configured `device` and its `device_fingerprint`,
+   and `default_context_tokens`. The offer is informational and does not load
+   the model.
+2. Send `POST /v1/chat/sessions` with `mode: "observed_gguf"`, the inventory's
+   `model_id`, `artifact_id`, `content_id`, the offered device identifier as
+   `device`, and its `device_fingerprint`. Supply `context_size` or use the
+   reported default. The server validates the context against GGUF metadata and
+   the runtime policy before starting the process.
+3. Keep the UI in preparation while the request is outstanding. Core verifies
+   the artifact, observes the runtime load for that exact target and issues
+   an admission decision. HTTP 201 confirms an available session and includes
+   `admission.status`, `admission.verdict`, the verified `context_size` and
+   `execution_evidence`. An offer or HTTP GET is never an admission.
+4. Send turns to that session and close it with DELETE. One observed session
+   owns the configured llama-server at a time.
+
+Opening errors in this mode include `status: "rejected"`, `error_code`,
+`phase` and `recommended_action` once accepted for evaluation or preparation.
+Request syntax, capacity and shutdown still use the existing HTTP errors.
+
+| Code | Phase | Desktop action |
+| --- | --- | --- |
+| `CHAT_GGUF_SELECTION_REQUIRED`, `MODEL_NOT_FOUND` | Selection | Refresh inventory and select the exact registered artifact |
+| `CHAT_VULKAN_UNAVAILABLE`, `CHAT_VULKAN_IDENTITY_MISMATCH` | Selection | Refresh the device offer |
+| `CHAT_GGUF_ARTIFACT_INVALID`, `CHAT_GGUF_FORMAT_UNSUPPORTED` | Evaluation | Validate the files and select a single GGUF with a chat template |
+| `CHAT_CONTEXT_NOT_SUPPORTED` | Preparation | Select an allowed context |
+| `CHAT_CONTEXT_RESOURCES_UNAVAILABLE` | Preparation | Release resources or reduce context |
+| `ADMISSION_INSUFFICIENT_EVIDENCE`, `MODEL_INCOMPATIBLE` | Admission | Present the admission verdict and inspect the compatibility evidence |
 
 ## GGUF CPU session
 
@@ -171,3 +226,104 @@ Use the pinned GGUF and runtime in [Experimental eligibility](#experimental-elig
 - A resident client can send `"castlearq_compaction": {"discardable_turns": [0]}`. Indexes are zero-based historical user rounds, including each round's replies and complete tool exchanges. Leave required instructions and facts in the system message or unmarked rounds. The active round is ineligible. Only if the original exceeds the budget does Core omit the authorized rounds and count the revised input. The settled JSON or SSE finish chunk reports the original and compacted counts and the omitted indexes. `usage` describes the retained input. The original remains with the client. Omission loses information and generates no semantic summary.
 
 Both paths use the confirmed effective context. For 16384 tokens with a budget of 2048 output tokens and one reserved token, the maximum rendered input is 14335 tokens. The input includes the template, history and applicable tool definitions and results. Resident replies are subject to authorization, confirmation, slot sanitation and authenticated reoffer.
+
+## Model Hub
+
+The native server exposes these loopback routes for public Hugging Face GGUFs.
+The curated `GET /v1/models` and local `GET /v1/artifacts` keep their roles.
+The OpenAI-compatible listener does not serve these routes.
+
+| Method and path | Request | Response |
+| --- | --- | --- |
+| `GET /v1/model-hub/search` | `query`, optional `limit` and opaque `cursor` | `200` with `candidates` and `next_cursor` |
+| `GET /v1/model-hub/repository` | `repository`, optional `filename` and commit `revision` | `200` with metadata, variants, complete `split_sets` when present and the requested selection |
+| `POST /v1/model-hub/plan` | Selection JSON | `200` with the declarations at that commit, weight estimate and disk plan |
+| `POST /v1/model-hub/acquisitions` | Selection JSON | `202` with `operation_id`, `status_path`, `request`, `status` and `progress` |
+| `GET /v1/model-hub/acquisitions/{operation_id}` | No query or body | `200` with current status, progress and terminal result when available |
+| `POST /v1/model-hub/acquisitions/{operation_id}/cancel` | No query or body | `202` when accepted, `200` when already cancelled, `409` after registration starts or another terminal outcome |
+
+A selection accepts `repository`, `filename`, `revision` and optional
+`provider: huggingface`. Use the exact filename and full commit SHA from the
+preview. The plan is read-only. Acquisition resolves the same commit and
+rechecks provider declarations and local disk before transferring. In a
+plan, `required_disk_bytes` covers the complete selection and
+`remaining_disk_bytes` accounts for eligible staged bytes.
+
+```bash
+core=http://127.0.0.1:8000
+hub=$core/v1/model-hub
+curl -fsSG "$hub/repository" --data-urlencode "repository=$REPOSITORY" \
+  --data-urlencode "filename=$FILENAME"
+# Set REVISION to selection.revision.value from the inspection response.
+selection=$(jq -n --arg repository "$REPOSITORY" --arg filename "$FILENAME" \
+  --arg revision "$REVISION" '{repository:$repository, filename:$filename, revision:$revision}')
+curl -fsS "$hub/plan" -H 'Content-Type: application/json' -d "$selection"
+job=$(curl -fsS "$hub/acquisitions" -H 'Content-Type: application/json' -d "$selection")
+status_path=$(jq -r .status_path <<< "$job")
+curl -fsS "$core$status_path"
+curl -fsS -X POST "$core$status_path/cancel"
+```
+
+### Progress, cancellation and recovery
+
+Poll the operation to observe `progress.phase` (`planning`, `transferring`,
+`verifying`, `registering`, then the terminal state), `transferred_bytes`,
+`reused_bytes`, `total_bytes`, `percent`, `current_file`,
+`completed_files`, `total_files`, `verification` and `registration`.
+Byte progress includes retained bytes and can reach 100 percent before hash
+verification and registration. Unknown totals and percentages are null.
+A plan with insufficient disk or an unknown size blocks the transfer.
+
+`running` and `cancelling` are nonterminal. Terminal states are
+`succeeded`, `reused`, `cancelled`, `blocked` and `failed`. Each server
+runs one acquisition at a time. Duplicate active requests return the same
+ID and share its cancellation. A different selection receives
+`409 MODEL_HUB_BUSY`. Search and inventory remain available. The last 32
+operation records are retained in memory. IDs expire on restart or eviction.
+
+A cancellation request is confirmed at a worker checkpoint during transfer
+or hashing. Model-file network I/O uses a five-second inactivity timeout.
+The worker closes the response and preserves eligible staging files.
+Registration is a commit point. After it starts, cancellation returns
+`409 MODEL_HUB_CANCEL_TOO_LATE` and the operation continues to its terminal
+state. Shutdown requests cancellation and waits for cleanup or registration.
+
+Start the same selection again to recover after a restart. Staging is bound
+to provider, repository, immutable revision, exact filenames, sizes and
+declared checksums. Recovery across operations reuses bytes only when the
+source declared a SHA-256. Core requires a valid HTTP Range response and
+verifies the final checksum before publication. An unsupported or invalid
+Range leaves the partial unpublished. An already registered, verified
+selection returns `reused` with zero transferred bytes.
+
+### Split GGUF
+
+Select the first canonical fragment, such as
+`model-Q4_K_M-00001-of-00002.gguf`. Core groups exact sibling names under the
+same prefix, repository and SHA, checks complete ordered indices, valid
+sizes and consistent declarations, and exposes the ordered files as one
+selection. Supported splits have 2 to 512 root-level files. The first file
+is the llama.cpp entrypoint. Files remain separate and are acquired
+sequentially.
+
+Core checks the local `split.no`, `split.count` and consistency of the
+optional tensor count. The library path becomes visible only after each
+file has passed size validation and hashing and Core has registered the
+whole set. `GET /v1/artifacts` reports the entrypoint, file sizes, declared
+checksums, local SHA-256 IDs and a separate package ID. `content_id` retains
+its existing meaning for the entry file. A missing declared digest yields
+`source_checksum: unknown` even when Core recorded the local digest.
+`castlearq validate` verifies the registered set.
+
+Pre-download estimates use the sum of the file sizes for CPU weights.
+Architecture support, available VRAM and RAM, context, buffers and backend
+behaviour require local runtime evidence. Core currently blocks inference
+for split sets until its admission path can verify evidence for the whole
+set. The acquisition fixture establishes integrity and lifecycle behavior.
+
+Immediate failures use `error_code` and `error`. Terminal failures return
+these fields under `result`. The server requires a local peer and matching
+loopback Host and Origin if supplied. It caps search pages at 100, metadata
+work at four concurrent requests and selection JSON at 4 KiB. Outbound
+requests use the fixed Hugging Face origin and explicitly allowed HTTPS
+storage redirects. Progress is available by polling.
